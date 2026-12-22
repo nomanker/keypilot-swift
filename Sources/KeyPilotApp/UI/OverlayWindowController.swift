@@ -46,6 +46,7 @@ final class OverlayWindowController {
         p.hasShadow = false
         p.ignoresMouseEvents = true
         p.level = .screenSaver
+        p.sharingType = .readOnly
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         p.hidesOnDeactivate = false
 

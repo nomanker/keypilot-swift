@@ -1,3 +1,4 @@
+import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
@@ -41,7 +42,10 @@ final class GlobalEventInterceptor: @unchecked Sendable {
     private var isInstalled = false
     private var triggerMode: TriggerMode = .rightCommandTapAndOptionSpace
     private var activeSwallowEnabled = false
+    private var activeIsLatched = false
     private var armingTriggerModifier = false
+    private var frozenForDebug = false
+    private var screenshotGraceUntil: CFAbsoluteTime = 0
     private var rightModCurrentlyDown = false
 
     // Callbacks invoked on MainActor
@@ -58,10 +62,21 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         lock.unlock()
     }
 
-    func setSessionState(isActive: Bool, isArming: Bool) {
+    func setSessionState(isActive: Bool, isLatched: Bool, isArming: Bool, isFrozen: Bool) {
         lock.lock()
         self.activeSwallowEnabled = isActive
+        self.activeIsLatched = isLatched
         self.armingTriggerModifier = isArming
+        self.frozenForDebug = isFrozen
+        if !isActive {
+            self.screenshotGraceUntil = 0
+        }
+        lock.unlock()
+    }
+
+    func extendScreenshotGrace(seconds: Double = 15.0) {
+        lock.lock()
+        self.screenshotGraceUntil = max(self.screenshotGraceUntil, CFAbsoluteTimeGetCurrent() + seconds)
         lock.unlock()
     }
 
@@ -148,9 +163,14 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         lock.lock()
         let currentTriggerMode = triggerMode
         let isActive = activeSwallowEnabled
+        let isLatched = activeIsLatched
         let isArming = armingTriggerModifier
+        let isFrozen = frozenForDebug
+        let graceUntil = screenshotGraceUntil
         let modDown = rightModCurrentlyDown
         lock.unlock()
+
+        let now = CFAbsoluteTimeGetCurrent()
 
         switch type {
         case .flagsChanged:
@@ -164,6 +184,16 @@ final class GlobalEventInterceptor: @unchecked Sendable {
                     self?.onOtherKeyDuringArming?()
                 }
             } else if isActive {
+                let loc = event.location
+                // Clicking top menu bar (e.g. screenshot/debug app icon) keeps overlay alive and arms grace window
+                if loc.y <= 40.0 {
+                    extendScreenshotGrace(seconds: 15.0)
+                    return Unmanaged.passUnretained(event)
+                }
+                // Keep overlay visible while frozen or during screenshot capture drag!
+                if isFrozen || now < graceUntil || isScreenshotToolActive() {
+                    return Unmanaged.passUnretained(event)
+                }
                 DispatchQueue.main.async { [weak self] in
                     self?.onOutsideMouseDown?()
                 }
@@ -194,8 +224,20 @@ final class GlobalEventInterceptor: @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             }
 
-            // While KeyPilot overlay is active, swallow keyDown and route to controller
+            // While KeyPilot overlay is active, pass through macOS & 3rd-party screenshot chords
+            // (Cmd+Shift+3/4/5, Ctrl+Cmd+A WeChat, Cmd+Shift+A QQ/Snipaste, F1, etc.)
+            // and keep the overlay visible while dragging the screenshot!
             if isActive {
+                if isScreenshotOrSystemPassthroughChord(keyCode: keyCode, flags: flags, isLatched: isLatched) {
+                    if modDown {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onOtherKeyDuringArming?()
+                        }
+                    }
+                    extendScreenshotGrace(seconds: 15.0)
+                    return Unmanaged.passUnretained(event)
+                }
+
                 // If user is holding Right Command while already active and hits a key, cancel pending tap toggle-off
                 if modDown {
                     DispatchQueue.main.async { [weak self] in
@@ -213,6 +255,10 @@ final class GlobalEventInterceptor: @unchecked Sendable {
 
         case .keyUp:
             if isActive {
+                let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                if isScreenshotOrSystemPassthroughChord(keyCode: keyCode, flags: event.flags, isLatched: isLatched) || now < graceUntil {
+                    return Unmanaged.passUnretained(event)
+                }
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -220,6 +266,42 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         default:
             return Unmanaged.passUnretained(event)
         }
+    }
+
+    private func isScreenshotOrSystemPassthroughChord(keyCode: UInt16, flags: CGEventFlags, isLatched: Bool) -> Bool {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasShift = flags.contains(.maskShift)
+        let hasCtrl = flags.contains(.maskControl)
+        let hasOpt = flags.contains(.maskAlternate)
+
+        // Common screenshot function keys: F1 (122), F2 (120), F3 (99), F4 (118) (Snipaste, iShot, etc.)
+        if keyCode == 122 || keyCode == 120 {
+            return true
+        }
+        // macOS native screenshot (Cmd+Shift+3/4/5/6) & WeChat/QQ/CleanShot (Ctrl+Cmd+A, Cmd+Shift+A, Opt+Cmd+A)
+        if hasCmd && (hasShift || hasCtrl || hasOpt) {
+            return true
+        }
+        // In hands-free latched/tap mode, Command is never used for typing hints -> pass all Cmd+key system chords through
+        if isLatched && hasCmd {
+            return true
+        }
+        // Ctrl+Alt+A (common third-party screenshot chord)
+        if hasCtrl && hasOpt {
+            return true
+        }
+        return false
+    }
+
+    private func isScreenshotToolActive() -> Bool {
+        // Check common screenshot UI bundle IDs without blocking
+        if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() {
+            let screenshotApps = ["screencapture", "snipaste", "cleanshot", "shottr", "ishot", "xsnip", "pixpin"]
+            if screenshotApps.contains(where: { front.contains($0) }) {
+                return true
+            }
+        }
+        return false
     }
 
     private func handleFlagsChanged(event: CGEvent, mode: TriggerMode) {

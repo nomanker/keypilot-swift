@@ -460,6 +460,9 @@ final class OverlayCanvasView: NSView {
             if !state.typedPrefix.isEmpty {
                 label += " · \(state.typedPrefix)"
             }
+            if state.isFrozenForDebug {
+                label += " · 📌冻结"
+            }
             if state.isRecordingMacro {
                 label += " · ●\(state.recordedStepCount)步"
             }

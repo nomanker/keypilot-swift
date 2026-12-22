@@ -14,6 +14,7 @@ final class MenuBarController: NSObject {
     private let statusLineItem = NSMenuItem(title: "状态：待机", action: nil, keyEquivalent: "")
     private let memoryCountItem = NSMenuItem(title: "已记住肌肉记忆：0 条", action: #selector(openMuscleMemory), keyEquivalent: "")
     private let hudToggleItem = NSMenuItem(title: "提示框：极简避让模式（点击切换隐藏）", action: #selector(toggleHUDVisibility), keyEquivalent: "")
+    private let freezeItem = NSMenuItem(title: "📌 冻结画面供截图调试 (激活后按 `)", action: #selector(toggleFreeze), keyEquivalent: "")
     private let recordMacroItem = NSMenuItem(title: "● 开始录制多步宏", action: #selector(toggleMacroRecording), keyEquivalent: "")
 
     init(controller: KeyPilotController, settingsWindow: SettingsWindowController) {
@@ -55,6 +56,9 @@ final class MenuBarController: NSObject {
 
         hudToggleItem.target = self
         menu.addItem(hudToggleItem)
+
+        freezeItem.target = self
+        menu.addItem(freezeItem)
 
         recordMacroItem.target = self
         menu.addItem(recordMacroItem)
@@ -119,6 +123,13 @@ final class MenuBarController: NSObject {
                     : "提示框：极简避让（点击彻底隐藏）"
             }
             .store(in: &cancellables)
+
+        controller.$isFrozenForDebug
+            .receive(on: RunLoop.main)
+            .sink { [weak self] frozen in
+                self?.freezeItem.title = frozen ? "📌 取消画面冻结" : "📌 冻结画面供截图调试 (激活后按 `)"
+            }
+            .store(in: &cancellables)
     }
 
     @objc private func toggleHUDVisibility() {
@@ -127,6 +138,10 @@ final class MenuBarController: NSObject {
         } else {
             controller.settingsStore.settings.hudStyle = .hidden
         }
+    }
+
+    @objc private func toggleFreeze() {
+        controller.toggleFreezeForScreenshot()
     }
 
     @objc private func toggleActivation() {

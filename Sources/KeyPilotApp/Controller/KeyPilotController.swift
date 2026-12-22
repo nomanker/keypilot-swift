@@ -27,6 +27,7 @@ struct OverlayRenderState {
     var highlightMuscleMemory: Bool = true
     var hudStyle: HUDStyle = .compactAutoAvoid
     var showHelpOverlay: Bool = false
+    var isFrozenForDebug: Bool = false
     var latencyMs: Double = 0
     var channelSummary: String = ""
     var isRecordingMacro: Bool = false
@@ -44,6 +45,7 @@ final class KeyPilotController: ObservableObject {
     @Published private(set) var isRecordingMacro: Bool = false
     @Published private(set) var recordedStepCount: Int = 0
     @Published private(set) var tapInstalled: Bool = false
+    @Published private(set) var isFrozenForDebug: Bool = false
     @Published private(set) var toastText: String?
 
     let settingsStore: SettingsStore
@@ -128,6 +130,17 @@ final class KeyPilotController: ObservableObject {
 
     func toggleManualActivation() {
         handleTransition(quasimode.toggleShortcutPressed())
+    }
+
+    func toggleFreezeForScreenshot() {
+        isFrozenForDebug.toggle()
+        if isFrozenForDebug && !quasimode.isActive {
+            handleTransition(quasimode.toggleShortcutPressed())
+        } else {
+            syncInterceptorSession()
+            renderOverlay()
+        }
+        showToast(isFrozenForDebug ? "📌 画面已冻结（可自由截图，按 ` 或 Esc 解冻）" : "已取消冻结")
     }
 
     func startMacroRecording() {
@@ -276,7 +289,9 @@ final class KeyPilotController: ObservableObject {
     private func syncInterceptorSession() {
         interceptor.setSessionState(
             isActive: quasimode.isActive,
-            isArming: quasimode.isArmingFromIdle
+            isLatched: quasimode.state == .activeLatched,
+            isArming: quasimode.isArmingFromIdle,
+            isFrozen: isFrozenForDebug
         )
     }
 
@@ -334,6 +349,7 @@ final class KeyPilotController: ObservableObject {
         scrollAreaIndex = 0
         sliderState = nil
         showHelpOverlay = false
+        isFrozenForDebug = false
     }
 
     private func applySnapshot(_ snapshot: FusedPerceptionSnapshot) {
@@ -363,6 +379,14 @@ final class KeyPilotController: ObservableObject {
     // MARK: - Keyboard Dispatch While Active
 
     private func handleActiveKey(_ event: InterceptedKeyEvent) {
+        if event.characters == "`" && currentMode != .search && currentMode != .menuCommand {
+            isFrozenForDebug.toggle()
+            syncInterceptorSession()
+            renderOverlay()
+            showToast(isFrozenForDebug ? "📌 画面已冻结（截图不消失，按 ` 或 Esc 退出）" : "已取消冻结")
+            return
+        }
+
         if event.characters == "?" && currentMode != .search && currentMode != .menuCommand {
             showHelpOverlay.toggle()
             renderOverlay()
@@ -1038,6 +1062,7 @@ final class KeyPilotController: ObservableObject {
             highlightMuscleMemory: settingsStore.settings.highlightMuscleMemoryBadges,
             hudStyle: settingsStore.settings.hudStyle,
             showHelpOverlay: showHelpOverlay,
+            isFrozenForDebug: isFrozenForDebug,
             latencyMs: lastLatencyMs,
             channelSummary: lastChannelSummary,
             isRecordingMacro: isRecordingMacro,
