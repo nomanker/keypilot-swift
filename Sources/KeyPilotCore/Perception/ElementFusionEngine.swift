@@ -217,8 +217,8 @@ public final class ElementFusionEngine: Sendable {
                     && prev.frame.minX > windowFrame.maxX - 245.0
 
                 if inLeftSidebar || inRightSidebar {
-                    // Merge sidebar row items (e.g. "termbridge" + "收藏夹") into ONE row
-                    return gap <= 52.0 && combinedWidth <= 245.0
+                    // Merge sidebar row items (e.g. "termbridge" + "skydive" / "收藏夹") into ONE crisp row badge
+                    return gap <= 72.0 && combinedWidth <= 255.0
                 }
                 if inTopTabBar {
                     // Only merge fragments of the SAME tab title (gap <= 10pt), keep distinct tabs (>= 18pt apart) separate!

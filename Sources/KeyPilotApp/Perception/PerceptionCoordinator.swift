@@ -79,7 +79,7 @@ final class PerceptionCoordinator: @unchecked Sendable {
 
     /// Called on Right-Command keyDown (before release!) to silently top-up cache if needed.
     func hintUpcomingActivation() {
-        Task.detached(priority: .userInteractive) { [weak self] in
+        Task.detached(priority: .high) { [weak self] in
             await self?.prewarmIfChanged(force: false)
         }
     }
