@@ -140,7 +140,7 @@ private struct GeneralSettingsTab: View {
                     .padding(8)
                 }
 
-                GroupBox("激活方式与准模式") {
+                GroupBox("激活方式与提示框外观（免按住 · 防遮挡）") {
                     VStack(alignment: .leading, spacing: 12) {
                         Picker("触发模式", selection: $settingsStore.settings.triggerMode) {
                             ForEach(TriggerMode.allCases, id: \.self) { mode in
@@ -149,18 +149,32 @@ private struct GeneralSettingsTab: View {
                         }
                         .pickerStyle(.radioGroup)
 
-                        HStack {
-                            Text("长按激活延迟：\(settingsStore.settings.holdActivationDelayMs) ms")
-                            Slider(
-                                value: Binding(
-                                    get: { Double(settingsStore.settings.holdActivationDelayMs) },
-                                    set: { settingsStore.settings.holdActivationDelayMs = Int($0) }
-                                ),
-                                in: 60...280,
-                                step: 5
-                            )
+                        if settingsStore.settings.triggerMode.isTapMode {
+                            Text("单按一下右 ⌘/⌥ 即可松手，双手自由输入标号或搜屏；点完自动退出，再单按一次或按 Esc 取消。组合键（如右 ⌘+C）原样透传。")
+                                .font(.caption).foregroundColor(.secondary)
+                        } else if settingsStore.settings.triggerMode.isHoldMode {
+                            HStack {
+                                Text("长按激活延迟：\(settingsStore.settings.holdActivationDelayMs) ms")
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(settingsStore.settings.holdActivationDelayMs) },
+                                        set: { settingsStore.settings.holdActivationDelayMs = Int($0) }
+                                    ),
+                                    in: 60...280,
+                                    step: 5
+                                )
+                            }
                         }
-                        Text("短于此时间的右 ⌘+其他键（如右 ⌘+C）将原样透传给系统，不打断原有快捷键习惯。")
+
+                        Divider()
+
+                        Picker("悬浮提示框", selection: $settingsStore.settings.hudStyle) {
+                            ForEach(HUDStyle.allCases, id: \.self) { style in
+                                Text(style.displayTitle).tag(style)
+                            }
+                        }
+                        .pickerStyle(.radioGroup)
+                        Text("极简小胶囊会自动避开按钮与底部输入框；随时按 ? 可呼出/关闭完整模式帮助卡。")
                             .font(.caption).foregroundColor(.secondary)
                     }
                     .padding(8)
@@ -401,10 +415,11 @@ private struct MacrosAndAITab: View {
 
 private struct CheatSheetTab: View {
     private let rows: [(String, String, String)] = [
-        ("按住右 ⌘（>115ms）", "准模式呼出", "松手立刻回到正常打字；短按右 ⌘+C 原样透传"),
-        ("⌥ + Space", "常驻切换模式", "双手不需按住修饰键，按 Esc 或再按 ⌥+Space 退出"),
+        ("单按右 ⌘（松手即可）", "呼出 / 退出操控层", "无需一直按住！点完目标自动退出；右 ⌘+C 等组合键原样透传"),
+        ("⌥ + Space", "备用切换快捷键", "同样可随时呼出/关闭，按 Esc 退出"),
         ("直接敲字母标号", "点击元素并记住", "金色标号 = 肌肉记忆；Shift=右键，⌥=双击，⌃=仅悬停"),
         ("继续输入文字 或 /", "全屏文字搜屏", "支持中文与拼音首字母（如 fs→发送），搜中后自动记住永久快捷键"),
+        ("?", "开关快捷键帮助卡", "极简模式下不遮挡界面，忘记按键时按 ? 随时查看"),
         (";", "3×3 像素网格", "QWE/ASD/ZXC 递归缩放，HJKL 微调，F 全屏，Space 点击（100% 应用兼容）"),
         (",", "两步抓放拖拽", "先敲起点标号，再敲终点标号，平滑模拟鼠标拖拽"),
         (".", "OCR 选字复制", "敲标号复制整段；Shift+标号 选起点，再敲终点复制区间"),

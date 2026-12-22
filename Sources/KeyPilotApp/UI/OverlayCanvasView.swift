@@ -6,6 +6,8 @@ import KeyPilotCore
 /// High-FPS transparent Quartz canvas rendering KeyPilot's badges, golden muscle-memory indicators,
 /// Spotlight-style search HUD, 3×3 spatial grid, Pick & Drop tether, OCR blocks, and mode pill.
 final class OverlayCanvasView: NSView {
+    private let hudAdvisor = HUDLayoutAdvisor()
+
     var renderState = OverlayRenderState() {
         didSet {
             needsDisplay = true
@@ -50,6 +52,10 @@ final class OverlayCanvasView: NSView {
             drawModeHUD(ctx: ctx, state: state)
         case .windowManage:
             drawWindowCheatHUD(ctx: ctx, state: state)
+        }
+
+        if state.showHelpOverlay {
+            drawHelpOverlay(ctx: ctx, state: state)
         }
 
         if let toast = state.toastMessage, !toast.isEmpty {
@@ -441,18 +447,87 @@ final class OverlayCanvasView: NSView {
         }
     }
 
-    // MARK: - Bottom Status & Mode Pill
+    // MARK: - Smart Non-Occluding Status Pill & Optional On-Demand Help
 
     private func drawModeHUD(ctx: CGContext, state: OverlayRenderState) {
+        guard state.hudStyle != .hidden else { return }
+
+        let screenQuartz = activeDisplayQuartzBounds(state: state)
+        let occupied = occupiedQuartzRects(state: state)
+
+        if state.hudStyle == .compactAutoAvoid {
+            var label = "⌘ \(state.mode.displayName)"
+            if !state.typedPrefix.isEmpty {
+                label += " · \(state.typedPrefix)"
+            }
+            if state.isRecordingMacro {
+                label += " · ●\(state.recordedStepCount)步"
+            }
+            switch state.mode {
+            case .grid:
+                label += " · QWE/ASD/ZXC"
+            case .pickDrop:
+                label += " · 选起终点"
+            case .textCopy:
+                label += " · 敲标号复制"
+            case .scroll:
+                label += " · JKHL (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
+            case .slider:
+                let pct = Int(((state.activeSlider?.normalizedValue ?? 0) * 100).rounded())
+                label += " · \(pct)%"
+            default:
+                label += " · ?"
+            }
+
+            let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+            let attr: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white.withAlphaComponent(0.92)
+            ]
+            let textSize = (label as NSString).size(withAttributes: attr)
+            let pillW = Double(textSize.width) + 20.0
+            let pillH = 24.0
+
+            let quartzRect = hudAdvisor.bestNonOccludingRect(
+                size: (width: pillW, height: pillH),
+                in: screenQuartz,
+                avoiding: occupied
+            )
+            let pillRect = ScreenCoordinateConverter.quartzRectToLocalView(
+                quartzRect,
+                inOverlayQuartzFrame: state.overlayQuartzFrame
+            )
+
+            ctx.saveGState()
+            let path = CGPath(roundedRect: pillRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.78).cgColor)
+            ctx.fillPath()
+            ctx.addPath(path)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+            ctx.setLineWidth(0.9)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            (label as NSString).draw(
+                at: CGPoint(
+                    x: pillRect.minX + 10,
+                    y: pillRect.minY + (pillRect.height - textSize.height) * 0.5
+                ),
+                withAttributes: attr
+            )
+            return
+        }
+
+        // `.detailed`: compact top-center banner right below menu bar (never covers bottom input boxes/Dock)
         let anchor = activeDisplayLocalBounds(state: state)
         let appTitle = state.appContext?.appName ?? "macOS"
-        let latchTag = state.isLatched ? "常驻" : "准模式"
         let recTag = state.isRecordingMacro ? "  ● 录制宏(\(state.recordedStepCount)步)" : ""
 
         let modeHint: String
         switch state.mode {
         case .hint:
-            modeHint = "金标=肌肉记忆  /搜屏  ;网格  ,抓放  .复制  [窗口  ]滚动  =滑块  \\菜单"
+            modeHint = "金标=肌肉记忆  /搜屏  ;网格  ,抓放  .复制  [窗口  ]滚动  =滑块  \\菜单  ?帮助"
         case .grid:
             modeHint = "QWE/ASD/ZXC 缩放  HJKL 微调  F 全屏  Space 点击  ⌫ 返回上级"
         case .pickDrop:
@@ -460,7 +535,7 @@ final class OverlayCanvasView: NSView {
         case .textCopy:
             modeHint = "敲标号复制整块  Shift+标号 选范围起点再选终点"
         case .scroll:
-            modeHint = "J/K/H/L 平滑滚动  D/U 大幅翻页  Tab 切换滚动区 (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
+            modeHint = "J/K/H/L 平滑滚动  D/U 翻页  Tab 切换滚动区 (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
         case .slider:
             let pct = Int(((state.activeSlider?.normalizedValue ?? 0) * 100).rounded())
             modeHint = "滑块 \(pct)% · H/L ±5% · Shift±1% · 0-9 直跳 · Tab 切滑块"
@@ -468,20 +543,19 @@ final class OverlayCanvasView: NSView {
             modeHint = ""
         }
 
-        let topLine = "KeyPilot · \(state.mode.displayName) [\(latchTag)] · \(appTitle) · \(String(format: "%.0fms", state.latencyMs)) (\(state.channelSummary))\(recTag)"
-        let topFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let subFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let topLine = "KeyPilot · \(state.mode.displayName) · \(appTitle) · \(String(format: "%.0fms", state.latencyMs)) (\(state.channelSummary))\(recTag)"
+        let topFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let subFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
         let w1 = (topLine as NSString).size(withAttributes: [.font: topFont]).width
         let w2 = (modeHint as NSString).size(withAttributes: [.font: subFont]).width
-        let pillW = min(anchor.width - 40, max(w1, w2) + 32)
-        let pillH: CGFloat = modeHint.isEmpty ? 34 : 52
-        let pillRect = CGRect(x: anchor.midX - pillW * 0.5, y: anchor.minY + 34, width: pillW, height: pillH)
+        let pillW = min(anchor.width - 40, max(w1, w2) + 28)
+        let pillH: CGFloat = modeHint.isEmpty ? 30 : 44
+        let pillRect = CGRect(x: anchor.midX - pillW * 0.5, y: anchor.maxY - 38 - pillH, width: pillW, height: pillH)
 
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 16, color: NSColor.black.withAlphaComponent(0.45).cgColor)
-        let path = CGPath(roundedRect: pillRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
         ctx.addPath(path)
-        ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.92).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.86).cgColor)
         ctx.fillPath()
         ctx.addPath(path)
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
@@ -490,46 +564,109 @@ final class OverlayCanvasView: NSView {
         ctx.restoreGState()
 
         (topLine as NSString).draw(
-            at: CGPoint(x: pillRect.minX + 16, y: pillRect.maxY - 22),
+            at: CGPoint(x: pillRect.minX + 14, y: pillRect.maxY - 19),
             withAttributes: [.font: topFont, .foregroundColor: NSColor.white]
         )
         if !modeHint.isEmpty {
             (modeHint as NSString).draw(
-                at: CGPoint(x: pillRect.minX + 16, y: pillRect.minY + 10),
+                at: CGPoint(x: pillRect.minX + 14, y: pillRect.minY + 7),
                 withAttributes: [.font: subFont, .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.86, blue: 0.98, alpha: 0.88)]
             )
         }
     }
 
-    // MARK: - Learning & Confirmation Toast
+    private func drawHelpOverlay(ctx: CGContext, state: OverlayRenderState) {
+        let anchor = activeDisplayLocalBounds(state: state)
+        let w: CGFloat = 460
+        let h: CGFloat = 216
+        let rect = CGRect(x: anchor.midX - w * 0.5, y: anchor.midY - h * 0.5, width: w, height: h)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -8), blur: 24, color: NSColor.black.withAlphaComponent(0.55).cgColor)
+        let path = CGPath(roundedRect: rect, cornerWidth: 14, cornerHeight: 14, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(calibratedRed: 0.07, green: 0.10, blue: 0.15, alpha: 0.95).cgColor)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.20, alpha: 0.55).cgColor)
+        ctx.setLineWidth(1.3)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let lines = [
+            "⌘ KeyPilot 快捷键速查（按 ? 或 Esc 关闭）",
+            "字母标号   点击并记住（金色★=肌肉记忆 · Shift右键 · ⌥双击）",
+            "/ 或打字   全屏搜屏（支持中文与拼音首字母，如 fs→发送）",
+            "; 网格     QWE/ASD/ZXC 缩放 + HJKL 微调 + Space 点击",
+            ", 抓放     先后敲起点/终点标号，自动平滑拖拽",
+            ". 复制     敲标号复制整段，Shift+起点→终点复制区间",
+            "] 滚动     JKHL 平滑滚动 · Tab 切容器   |   = 滑块微调",
+            "[ 窗口     H/L/K/J 半屏 · M 铺满 · D/A 跨屏   |   \\ 菜单与宏"
+        ]
+        for (idx, line) in lines.enumerated() {
+            let font = idx == 0 ? NSFont.systemFont(ofSize: 13.5, weight: .bold) : NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
+            let color = idx == 0 ? NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.40, alpha: 1.0) : NSColor.white.withAlphaComponent(0.92)
+            (line as NSString).draw(
+                at: CGPoint(x: rect.minX + 18, y: rect.maxY - 30 - CGFloat(idx) * 24),
+                withAttributes: [.font: font, .foregroundColor: color]
+            )
+        }
+    }
+
+    // MARK: - Learning & Confirmation Toast (Top-Corner Non-Occluding)
 
     private func drawToast(ctx: CGContext, message: String, state: OverlayRenderState) {
-        let anchor = activeDisplayLocalBounds(state: state)
-        let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         let attr: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.62, alpha: 1.0)
         ]
         let sz = (message as NSString).size(withAttributes: attr)
-        let rect = CGRect(
-            x: anchor.midX - sz.width * 0.5 - 18,
-            y: anchor.maxY - 88,
-            width: sz.width + 36,
-            height: sz.height + 16
+        let toastW = Double(sz.width) + 28.0
+        let toastH = Double(sz.height) + 12.0
+
+        let screenQuartz = activeDisplayQuartzBounds(state: state)
+        let toastQuartz = hudAdvisor.bestNonOccludingRect(
+            size: (width: toastW, height: toastH),
+            in: screenQuartz,
+            avoiding: occupiedQuartzRects(state: state),
+            marginX: 16.0,
+            topMenuBarInset: 42.0,
+            bottomInset: 16.0
+        )
+        let rect = ScreenCoordinateConverter.quartzRectToLocalView(
+            toastQuartz,
+            inOverlayQuartzFrame: state.overlayQuartzFrame
         )
 
         ctx.saveGState()
-        let path = CGPath(roundedRect: rect, cornerWidth: 11, cornerHeight: 11, transform: nil)
+        let path = CGPath(roundedRect: rect, cornerWidth: 10, cornerHeight: 10, transform: nil)
         ctx.addPath(path)
-        ctx.setFillColor(NSColor(calibratedRed: 0.11, green: 0.09, blue: 0.04, alpha: 0.94).cgColor)
+        ctx.setFillColor(NSColor(calibratedRed: 0.11, green: 0.09, blue: 0.04, alpha: 0.90).cgColor)
         ctx.fillPath()
         ctx.addPath(path)
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.20, alpha: 0.85).cgColor)
-        ctx.setLineWidth(1.4)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.20, alpha: 0.78).cgColor)
+        ctx.setLineWidth(1.2)
         ctx.strokePath()
         ctx.restoreGState()
 
-        (message as NSString).draw(at: CGPoint(x: rect.minX + 18, y: rect.minY + 8), withAttributes: attr)
+        (message as NSString).draw(
+            at: CGPoint(x: rect.minX + 14, y: rect.minY + (rect.height - sz.height) * 0.5),
+            withAttributes: attr
+        )
+    }
+
+    private func activeDisplayQuartzBounds(state: OverlayRenderState) -> ScreenRect {
+        if let screen = state.appContext?.screenFrame, !screen.isEmpty {
+            return screen
+        }
+        return state.overlayQuartzFrame
+    }
+
+    private func occupiedQuartzRects(state: OverlayRenderState) -> [ScreenRect] {
+        var rects = state.hints.map(\.element.frame)
+        rects.append(contentsOf: state.textBlocks.map(\.frame))
+        return rects
     }
 
     private func activeDisplayLocalBounds(state: OverlayRenderState) -> CGRect {

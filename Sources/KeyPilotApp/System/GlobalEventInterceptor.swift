@@ -24,25 +24,29 @@ struct InterceptedKeyEvent: Sendable {
     var isRightArrow: Bool { keyCode == 124 }
 }
 
-/// Low-latency global CGEventTap handling Right-Command / Right-Option Quasimode,
-/// Option+Space latched toggle, and key swallowing while KeyPilot's overlay is active.
+/// Low-latency global CGEventTap handling single-tap Right-Command / Right-Option toggles,
+/// optional hold Quasimode, Option+Space toggle, and key swallowing while KeyPilot is active.
 final class GlobalEventInterceptor: @unchecked Sendable {
     static let rightCommandKeyCode: UInt16 = 54
     static let rightOptionKeyCode: UInt16 = 61
     static let spaceKeyCode: UInt16 = 49
 
+    // macOS IOKit hardware-exact device-dependent modifier masks
+    private static let rightCommandDeviceMask: UInt64 = 0x0000_0010
+    private static let rightOptionDeviceMask: UInt64 = 0x0000_0040
+
     private let lock = NSLock()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isInstalled = false
-    private var triggerMode: TriggerMode = .rightCommandHoldAndOptionSpace
+    private var triggerMode: TriggerMode = .rightCommandTapAndOptionSpace
     private var activeSwallowEnabled = false
     private var armingTriggerModifier = false
     private var rightModCurrentlyDown = false
 
     // Callbacks invoked on MainActor
-    var onTriggerModifierDown: (() -> Void)?
-    var onTriggerModifierUp: (() -> Void)?
+    var onTriggerModifierDown: ((Int64) -> Void)?
+    var onTriggerModifierUp: ((Int64) -> Void)?
     var onOtherKeyDuringArming: (() -> Void)?
     var onToggleShortcut: (() -> Void)?
     var onActiveKeyDown: ((InterceptedKeyEvent) -> Void)?
@@ -74,7 +78,8 @@ final class GlobalEventInterceptor: @unchecked Sendable {
             (1 << CGEventType.flagsChanged.rawValue) |
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue)
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue)
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -126,7 +131,6 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
-        // Re-enable automatically if macOS temporarily disabled the tap
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
             let tap = eventTap
@@ -137,7 +141,6 @@ final class GlobalEventInterceptor: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        // Ignore synthetic events posted by KeyPilot itself
         if event.getIntegerValueField(.eventSourceUserData) == ActionSynthesizer.syntheticEventTag {
             return Unmanaged.passUnretained(event)
         }
@@ -146,6 +149,7 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         let currentTriggerMode = triggerMode
         let isActive = activeSwallowEnabled
         let isArming = armingTriggerModifier
+        let modDown = rightModCurrentlyDown
         lock.unlock()
 
         switch type {
@@ -153,8 +157,13 @@ final class GlobalEventInterceptor: @unchecked Sendable {
             handleFlagsChanged(event: event, mode: currentTriggerMode)
             return Unmanaged.passUnretained(event)
 
-        case .leftMouseDown:
-            if isActive {
+        case .leftMouseDown, .rightMouseDown:
+            if modDown && !isActive {
+                // RightCmd+Click should open links normally and cancel tap trigger
+                DispatchQueue.main.async { [weak self] in
+                    self?.onOtherKeyDuringArming?()
+                }
+            } else if isActive {
                 DispatchQueue.main.async { [weak self] in
                     self?.onOutsideMouseDown?()
                 }
@@ -173,19 +182,26 @@ final class GlobalEventInterceptor: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in
                     self?.onToggleShortcut?()
                 }
-                return nil // Swallow Option+Space
+                return nil
             }
 
-            // If user pressed a key before hold timer elapsed (e.g. RightCmd+C), cancel arming and pass through!
-            if isArming && !isActive {
+            // If user pressed a regular key while Right Command / Option is held from idle (e.g. RightCmd+C),
+            // cancel arming/tap immediately and pass through cleanly!
+            if (isArming || modDown) && !isActive {
                 DispatchQueue.main.async { [weak self] in
                     self?.onOtherKeyDuringArming?()
                 }
                 return Unmanaged.passUnretained(event)
             }
 
-            // While KeyPilot overlay is active, swallow all keyDown events and route to controller
+            // While KeyPilot overlay is active, swallow keyDown and route to controller
             if isActive {
+                // If user is holding Right Command while already active and hits a key, cancel pending tap toggle-off
+                if modDown {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onOtherKeyDuringArming?()
+                    }
+                }
                 let intercepted = buildKeyEvent(from: event, keyCode: keyCode)
                 DispatchQueue.main.async { [weak self] in
                     self?.onActiveKeyDown?(intercepted)
@@ -197,7 +213,7 @@ final class GlobalEventInterceptor: @unchecked Sendable {
 
         case .keyUp:
             if isActive {
-                return nil // Prevent stray keyUp reaching background apps
+                return nil
             }
             return Unmanaged.passUnretained(event)
 
@@ -213,43 +229,56 @@ final class GlobalEventInterceptor: @unchecked Sendable {
 
         let watchedKeyCode: UInt16
         let watchedFlag: CGEventFlags
-        switch mode {
-        case .rightCommandHoldAndOptionSpace:
+        let deviceMask: UInt64
+        if mode.usesRightCommand {
             watchedKeyCode = Self.rightCommandKeyCode
             watchedFlag = .maskCommand
-        case .rightOptionHoldAndOptionSpace:
+            deviceMask = Self.rightCommandDeviceMask
+        } else if mode.usesRightOption {
             watchedKeyCode = Self.rightOptionKeyCode
             watchedFlag = .maskAlternate
-        case .optionSpaceToggleOnly:
+            deviceMask = Self.rightOptionDeviceMask
+        } else {
             return
         }
 
-        guard keyCode == watchedKeyCode else { return }
+        // If another modifier (Shift/Ctrl/LeftCmd) is pressed while RightCmd is down, treat as chord not tap
+        if keyCode != watchedKeyCode {
+            lock.lock()
+            let wasModDown = rightModCurrentlyDown
+            lock.unlock()
+            if wasModDown {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onOtherKeyDuringArming?()
+                }
+            }
+            return
+        }
 
-        let nowDown = flags.contains(watchedFlag)
+        let hasDeviceBit = (flags.rawValue & deviceMask) != 0
+        let nowDown = hasDeviceBit || (flags.contains(watchedFlag) && (flags.rawValue & 0xFFFF) == 0)
+
         lock.lock()
         let wasDown = rightModCurrentlyDown
         rightModCurrentlyDown = nowDown
         lock.unlock()
 
+        let nowMs = Int64(CFAbsoluteTimeGetCurrent() * 1000.0)
         if nowDown && !wasDown {
-            // Ensure no conflicting modifiers (Shift/Ctrl) are held on initial trigger press
-            let clean = !flags.contains(.maskControl)
+            let clean = !flags.contains(.maskControl) && !flags.contains(.maskShift)
             if clean {
                 DispatchQueue.main.async { [weak self] in
-                    self?.onTriggerModifierDown?()
+                    self?.onTriggerModifierDown?(nowMs)
                 }
             }
         } else if !nowDown && wasDown {
             DispatchQueue.main.async { [weak self] in
-                self?.onTriggerModifierUp?()
+                self?.onTriggerModifierUp?(nowMs)
             }
         }
     }
 
     private func buildKeyEvent(from event: CGEvent, keyCode: UInt16) -> InterceptedKeyEvent {
-        // Extract pure unshifted/unmodified ASCII letter via virtual keyCode map first,
-        // because while Right Command is held, CGEvent's unicode string may still work or be command-modified.
         let chars = keyCodeToCharacter(keyCode: keyCode, shift: event.flags.contains(.maskShift))
             ?? extractUnicodeString(from: event)
         return InterceptedKeyEvent(
@@ -271,7 +300,6 @@ final class GlobalEventInterceptor: @unchecked Sendable {
         return String(utf16CodeUnits: chars, count: length)
     }
 
-    /// Reliable US QWERTY keyCode-to-character table that works cleanly even while Right Command is held down.
     private func keyCodeToCharacter(keyCode: UInt16, shift: Bool) -> String? {
         let baseMap: [UInt16: (String, String)] = [
             0: ("a", "A"), 1: ("s", "S"), 2: ("d", "D"), 3: ("f", "F"),

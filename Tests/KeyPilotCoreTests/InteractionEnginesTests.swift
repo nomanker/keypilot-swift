@@ -4,24 +4,54 @@ import Testing
 
 @Suite("Interaction Engines (Quasimode, Grid, PickDrop, Scroll, Slider, Window, Macro)")
 struct InteractionEnginesTests {
+    @Test("Single-tap Right Command toggles without holding and passes through Cmd+C")
+    func singleTapToggleLifecycle() {
+        var sm = QuasimodeStateMachine(triggerMode: .rightCommandTapAndOptionSpace, tapMaxDurationMs: 380)
+
+        // Tap Right Cmd (down at 1000ms, up at 1120ms) -> activates latched (hands free!)
+        #expect(sm.triggerModifierDown(nowMs: 1000) == .none)
+        #expect(sm.isArmingFromIdle)
+        #expect(sm.triggerModifierUp(nowMs: 1120) == .activate(isLatched: true, initialMode: .hint))
+        #expect(sm.state == .activeLatched)
+        #expect(sm.isActive)
+
+        // Tap Right Cmd again while active -> deactivates
+        #expect(sm.triggerModifierDown(nowMs: 2000) == .none)
+        #expect(sm.isActive)
+        #expect(sm.triggerModifierUp(nowMs: 2090) == .deactivate)
+        #expect(sm.state == .idle)
+
+        // Chord Right Cmd + C -> other key cancels tap, release does NOT activate
+        #expect(sm.triggerModifierDown(nowMs: 3000) == .none)
+        #expect(sm.otherKeyPressedDuringArming() == .none)
+        #expect(sm.state == .suppressedUntilRelease)
+        #expect(sm.triggerModifierUp(nowMs: 3150) == .none)
+        #expect(sm.state == .idle)
+
+        // Too-long hold (>380ms) without other key -> ignored cleanly
+        #expect(sm.triggerModifierDown(nowMs: 4000) == .none)
+        #expect(sm.triggerModifierUp(nowMs: 4600) == .none)
+        #expect(sm.state == .idle)
+    }
+
     @Test("Quasimode hold activation and quick Cmd+C passthrough")
     func quasimodeLifecycle() {
         var sm = QuasimodeStateMachine(triggerMode: .rightCommandHoldAndOptionSpace, holdDelayMs: 115)
 
         // Hold Right-Cmd -> timer fires -> active -> release -> deactivate
-        #expect(sm.triggerModifierDown() == .startHoldTimer(delayMs: 115))
+        #expect(sm.triggerModifierDown(nowMs: 100) == .startHoldTimer(delayMs: 115))
         #expect(sm.state == .armingHold)
         #expect(sm.holdTimerFired() == .activate(isLatched: false, initialMode: .hint))
         #expect(sm.isActive)
-        #expect(sm.triggerModifierUp() == .deactivate)
+        #expect(sm.triggerModifierUp(nowMs: 400) == .deactivate)
         #expect(!sm.isActive)
 
         // Quick Right-Cmd+C before timer fires -> cancel arming and pass through
-        #expect(sm.triggerModifierDown() == .startHoldTimer(delayMs: 115))
+        #expect(sm.triggerModifierDown(nowMs: 500) == .startHoldTimer(delayMs: 115))
         #expect(sm.otherKeyPressedDuringArming() == .cancelHoldTimer)
         #expect(sm.state == .suppressedUntilRelease)
         #expect(sm.holdTimerFired() == .none)
-        #expect(sm.triggerModifierUp() == .none)
+        #expect(sm.triggerModifierUp(nowMs: 580) == .none)
         #expect(sm.state == .idle)
 
         // Option+Space latches and toggles off
@@ -29,6 +59,34 @@ struct InteractionEnginesTests {
         #expect(sm.state == .activeLatched)
         #expect(sm.toggleShortcutPressed() == .deactivate)
         #expect(sm.state == .idle)
+    }
+
+    @Test("HUDLayoutAdvisor automatically avoids occupied corner controls")
+    func hudAntiOcclusionPlacement() {
+        let advisor = HUDLayoutAdvisor()
+        let screen = ScreenRect(x: 0, y: 0, width: 1440, height: 900)
+        // Put UI buttons in top-right and top-left corners
+        let occupied = [
+            ScreenRect(x: 1320, y: 40, width: 100, height: 28),
+            ScreenRect(x: 20, y: 40, width: 140, height: 28)
+        ]
+
+        let rect = advisor.bestNonOccludingRect(size: (width: 160, height: 24), in: screen, avoiding: occupied)
+        for occ in occupied {
+            #expect(rect.intersection(occ).isEmpty, "HUD must not overlap occupied controls")
+        }
+        // Should land at bottom-right corner (not bottom-center!)
+        #expect(rect.minX > 1200)
+        #expect(rect.minY > 800)
+    }
+
+    @Test("v0.1.0 settings migrate default hold mode to tap mode seamlessly")
+    func settingsMigrationFromV1() throws {
+        let legacyJSON = #"{"triggerMode":"rightCommandHoldAndOptionSpace","holdActivationDelayMs":115}"#
+        let decoded = try JSONDecoder().decode(KeyPilotSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.schemaVersion == KeyPilotSettings.currentSchemaVersion)
+        #expect(decoded.triggerMode == .rightCommandTapAndOptionSpace)
+        #expect(decoded.hudStyle == .compactAutoAvoid)
     }
 
     @Test("Spatial 3x3 grid recursive zoom, nudge, and undo")

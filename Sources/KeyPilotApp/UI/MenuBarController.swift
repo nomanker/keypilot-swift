@@ -13,6 +13,7 @@ final class MenuBarController: NSObject {
 
     private let statusLineItem = NSMenuItem(title: "状态：待机", action: nil, keyEquivalent: "")
     private let memoryCountItem = NSMenuItem(title: "已记住肌肉记忆：0 条", action: #selector(openMuscleMemory), keyEquivalent: "")
+    private let hudToggleItem = NSMenuItem(title: "提示框：极简避让模式（点击切换隐藏）", action: #selector(toggleHUDVisibility), keyEquivalent: "")
     private let recordMacroItem = NSMenuItem(title: "● 开始录制多步宏", action: #selector(toggleMacroRecording), keyEquivalent: "")
 
     init(controller: KeyPilotController, settingsWindow: SettingsWindowController) {
@@ -45,12 +46,15 @@ final class MenuBarController: NSObject {
 
         menu.addItem(NSMenuItem.separator())
 
-        let toggleItem = NSMenuItem(title: "立即呼出 / 退出操控层 (⌥Space)", action: #selector(toggleActivation), keyEquivalent: "")
+        let toggleItem = NSMenuItem(title: "立即呼出 / 退出操控层 (单按右⌘ / ⌥Space)", action: #selector(toggleActivation), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
 
         memoryCountItem.target = self
         menu.addItem(memoryCountItem)
+
+        hudToggleItem.target = self
+        menu.addItem(hudToggleItem)
 
         recordMacroItem.target = self
         menu.addItem(recordMacroItem)
@@ -105,6 +109,24 @@ final class MenuBarController: NSObject {
                 self?.recordMacroItem.title = recording ? "■ 停止并保存宏录制…" : "● 开始录制多步宏"
             }
             .store(in: &cancellables)
+
+        controller.settingsStore.$settings
+            .receive(on: RunLoop.main)
+            .sink { [weak self] settings in
+                guard let self else { return }
+                self.hudToggleItem.title = settings.hudStyle == .hidden
+                    ? "提示框：已隐藏（点击恢复极简胶囊）"
+                    : "提示框：极简避让（点击彻底隐藏）"
+            }
+            .store(in: &cancellables)
+    }
+
+    @objc private func toggleHUDVisibility() {
+        if controller.settingsStore.settings.hudStyle == .hidden {
+            controller.settingsStore.settings.hudStyle = .compactAutoAvoid
+        } else {
+            controller.settingsStore.settings.hudStyle = .hidden
+        }
     }
 
     @objc private func toggleActivation() {

@@ -25,6 +25,8 @@ struct OverlayRenderState {
     var activeSlider: SliderControlState?
     var toastMessage: String?
     var highlightMuscleMemory: Bool = true
+    var hudStyle: HUDStyle = .compactAutoAvoid
+    var showHelpOverlay: Bool = false
     var latencyMs: Double = 0
     var channelSummary: String = ""
     var isRecordingMacro: Bool = false
@@ -74,6 +76,7 @@ final class KeyPilotController: ObservableObject {
     private var textCopyStartBlock: SelectableTextBlock?
     private var scrollAreaIndex: Int = 0
     private var sliderState: SliderControlState?
+    private var showHelpOverlay: Bool = false
 
     init(
         settingsStore: SettingsStore,
@@ -192,6 +195,7 @@ final class KeyPilotController: ObservableObject {
     private func applySettings(_ settings: KeyPilotSettings) {
         quasimode.triggerMode = settings.triggerMode
         quasimode.holdDelayMs = settings.holdActivationDelayMs
+        quasimode.tapMaxDurationMs = settings.tapMaxDurationMs
         interceptor.configure(triggerMode: settings.triggerMode)
         perceptionCoordinator.updateSettings(settings)
         if settings.enableBackgroundPrewarm {
@@ -199,19 +203,22 @@ final class KeyPilotController: ObservableObject {
         } else {
             perceptionCoordinator.stopBackgroundPrewarm()
         }
+        if quasimode.isActive {
+            renderOverlay()
+        }
     }
 
     private func wireInterceptor() {
-        interceptor.onTriggerModifierDown = { [weak self] in
+        interceptor.onTriggerModifierDown = { [weak self] nowMs in
             Task { @MainActor in
                 guard let self else { return }
-                self.handleTransition(self.quasimode.triggerModifierDown())
+                self.handleTransition(self.quasimode.triggerModifierDown(nowMs: nowMs))
             }
         }
-        interceptor.onTriggerModifierUp = { [weak self] in
+        interceptor.onTriggerModifierUp = { [weak self] nowMs in
             Task { @MainActor in
                 guard let self else { return }
-                self.handleTransition(self.quasimode.triggerModifierUp())
+                self.handleTransition(self.quasimode.triggerModifierUp(nowMs: nowMs))
             }
         }
         interceptor.onOtherKeyDuringArming = { [weak self] in
@@ -269,7 +276,7 @@ final class KeyPilotController: ObservableObject {
     private func syncInterceptorSession() {
         interceptor.setSessionState(
             isActive: quasimode.isActive,
-            isArming: quasimode.state == .armingHold
+            isArming: quasimode.isArmingFromIdle
         )
     }
 
@@ -326,6 +333,7 @@ final class KeyPilotController: ObservableObject {
         textCopyStartBlock = nil
         scrollAreaIndex = 0
         sliderState = nil
+        showHelpOverlay = false
     }
 
     private func applySnapshot(_ snapshot: FusedPerceptionSnapshot) {
@@ -355,7 +363,18 @@ final class KeyPilotController: ObservableObject {
     // MARK: - Keyboard Dispatch While Active
 
     private func handleActiveKey(_ event: InterceptedKeyEvent) {
+        if event.characters == "?" && currentMode != .search && currentMode != .menuCommand {
+            showHelpOverlay.toggle()
+            renderOverlay()
+            return
+        }
+
         if event.isEscape {
+            if showHelpOverlay {
+                showHelpOverlay = false
+                renderOverlay()
+                return
+            }
             // If user typed something or zoomed grid, step back first; otherwise dismiss
             if currentMode == .grid, gridState?.undoZoom() == true {
                 renderOverlay()
@@ -1017,6 +1036,8 @@ final class KeyPilotController: ObservableObject {
             activeSlider: toastOnly ? nil : sliderState,
             toastMessage: toastText,
             highlightMuscleMemory: settingsStore.settings.highlightMuscleMemoryBadges,
+            hudStyle: settingsStore.settings.hudStyle,
+            showHelpOverlay: showHelpOverlay,
             latencyMs: lastLatencyMs,
             channelSummary: lastChannelSummary,
             isRecordingMacro: isRecordingMacro,

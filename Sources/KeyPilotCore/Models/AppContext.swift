@@ -53,15 +53,15 @@ public enum KeyPilotMode: String, Codable, Equatable, Sendable {
     public var displayName: String {
         switch self {
         case .idle: return "待机"
-        case .hint: return "标号点击"
-        case .search: return "文字搜屏"
-        case .grid: return "像素网格"
-        case .pickDrop: return "两步抓放"
-        case .textCopy: return "选字复制"
-        case .scroll: return "平滑滚动"
-        case .slider: return "进度微调"
-        case .windowManage: return "窗口平铺"
-        case .menuCommand: return "菜单与宏"
+        case .hint: return "标号"
+        case .search: return "搜屏"
+        case .grid: return "网格"
+        case .pickDrop: return "抓放"
+        case .textCopy: return "复制"
+        case .scroll: return "滚动"
+        case .slider: return "滑块"
+        case .windowManage: return "窗口"
+        case .menuCommand: return "菜单"
         }
     }
 }
@@ -77,26 +77,73 @@ public enum ClickActionKind: String, Codable, Equatable, Sendable {
 
 /// How KeyPilot is activated from anywhere in macOS.
 public enum TriggerMode: String, Codable, CaseIterable, Equatable, Sendable {
-    case rightCommandHoldAndOptionSpace  // Recommended default
-    case rightOptionHoldAndOptionSpace
-    case optionSpaceToggleOnly
+    case rightCommandTapAndOptionSpace   // Default: single-tap Right Command toggles ON/OFF (no holding!)
+    case rightOptionTapAndOptionSpace    // Single-tap Right Option toggles ON/OFF
+    case optionSpaceToggleOnly           // Only Option+Space toggles ON/OFF
+    case rightCommandHoldAndOptionSpace  // Quasimode: hold Right Command, release to exit
+    case rightOptionHoldAndOptionSpace   // Quasimode: hold Right Option, release to exit
+
+    public var isTapMode: Bool {
+        self == .rightCommandTapAndOptionSpace || self == .rightOptionTapAndOptionSpace
+    }
+
+    public var isHoldMode: Bool {
+        self == .rightCommandHoldAndOptionSpace || self == .rightOptionHoldAndOptionSpace
+    }
+
+    public var usesRightCommand: Bool {
+        self == .rightCommandTapAndOptionSpace || self == .rightCommandHoldAndOptionSpace
+    }
+
+    public var usesRightOption: Bool {
+        self == .rightOptionTapAndOptionSpace || self == .rightOptionHoldAndOptionSpace
+    }
 
     public var displayTitle: String {
         switch self {
-        case .rightCommandHoldAndOptionSpace:
-            return "右 ⌘ 按住即用（准模式）+ ⌥Space 切换"
-        case .rightOptionHoldAndOptionSpace:
-            return "右 ⌥ 按住即用（准模式）+ ⌥Space 切换"
+        case .rightCommandTapAndOptionSpace:
+            return "单按右 ⌘ 呼出/退出（免按住，推荐）+ ⌥Space"
+        case .rightOptionTapAndOptionSpace:
+            return "单按右 ⌥ 呼出/退出（免按住）+ ⌥Space"
         case .optionSpaceToggleOnly:
             return "仅 ⌥Space 呼出 / Esc 退出"
+        case .rightCommandHoldAndOptionSpace:
+            return "按住右 ⌘ 准模式（松手退出）+ ⌥Space"
+        case .rightOptionHoldAndOptionSpace:
+            return "按住右 ⌥ 准模式（松手退出）+ ⌥Space"
+        }
+    }
+}
+
+/// Controls the floating status HUD style to avoid blocking UI content.
+public enum HUDStyle: String, Codable, CaseIterable, Equatable, Sendable {
+    case compactAutoAvoid   // Tiny translucent corner pill that automatically avoids visible controls
+    case hidden             // Zero HUD box on screen (only badges + menu bar status)
+    case detailed           // Top floating banner showing mode key reminders
+
+    public var displayTitle: String {
+        switch self {
+        case .compactAutoAvoid:
+            return "极简角落小胶囊（自动避让按钮，不遮挡，推荐）"
+        case .hidden:
+            return "完全隐藏提示框（仅显示标号，彻底零遮挡）"
+        case .detailed:
+            return "顶部详细提示条（显示模式快捷键说明）"
         }
     }
 }
 
 /// Complete user-configurable settings persisted to disk.
 public struct KeyPilotSettings: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public var schemaVersion: Int
     public var triggerMode: TriggerMode
-    /// Delay in ms before a held Right-Command becomes Quasimode (taps shorter than this pass through normally).
+    /// Floating status HUD appearance & anti-occlusion policy.
+    public var hudStyle: HUDStyle
+    /// Max press duration (ms) for a single-tap modifier to toggle KeyPilot (longer presses ignored).
+    public var tapMaxDurationMs: Int
+    /// Delay in ms before a held modifier activates Quasimode (when hold mode is selected).
     public var holdActivationDelayMs: Int
     /// Home-row-first alphabet used to construct hint codes.
     public var hintAlphabet: String
@@ -120,7 +167,10 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
     public var enableLocalLLMRouter: Bool
 
     public init(
-        triggerMode: TriggerMode = .rightCommandHoldAndOptionSpace,
+        schemaVersion: Int = KeyPilotSettings.currentSchemaVersion,
+        triggerMode: TriggerMode = .rightCommandTapAndOptionSpace,
+        hudStyle: HUDStyle = .compactAutoAvoid,
+        tapMaxDurationMs: Int = 380,
         holdActivationDelayMs: Int = 115,
         hintAlphabet: String = "FDSAJKLGHWEIOURTCVBNM",
         enableHybridVision: Bool = true,
@@ -134,7 +184,10 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         localLLMModel: String = "qwen2.5:3b",
         enableLocalLLMRouter: Bool = false
     ) {
+        self.schemaVersion = schemaVersion
         self.triggerMode = triggerMode
+        self.hudStyle = hudStyle
+        self.tapMaxDurationMs = tapMaxDurationMs
         self.holdActivationDelayMs = holdActivationDelayMs
         self.hintAlphabet = hintAlphabet
         self.enableHybridVision = enableHybridVision
@@ -147,6 +200,32 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         self.localLLMEndpoint = localLLMEndpoint
         self.localLLMModel = localLLMModel
         self.enableLocalLLMRouter = enableLocalLLMRouter
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        var decodedTrigger = try c.decodeIfPresent(TriggerMode.self, forKey: .triggerMode) ?? .rightCommandTapAndOptionSpace
+        // Seamlessly migrate v0.1.0 default (hold-to-activate) to v0.1.1 tap-to-toggle so users don't have to hold modifier keys
+        if decodedVersion < 2 && decodedTrigger == .rightCommandHoldAndOptionSpace {
+            decodedTrigger = .rightCommandTapAndOptionSpace
+        }
+        self.schemaVersion = Self.currentSchemaVersion
+        self.triggerMode = decodedTrigger
+        self.hudStyle = try c.decodeIfPresent(HUDStyle.self, forKey: .hudStyle) ?? .compactAutoAvoid
+        self.tapMaxDurationMs = try c.decodeIfPresent(Int.self, forKey: .tapMaxDurationMs) ?? 380
+        self.holdActivationDelayMs = try c.decodeIfPresent(Int.self, forKey: .holdActivationDelayMs) ?? 115
+        self.hintAlphabet = try c.decodeIfPresent(String.self, forKey: .hintAlphabet) ?? "FDSAJKLGHWEIOURTCVBNM"
+        self.enableHybridVision = try c.decodeIfPresent(Bool.self, forKey: .enableHybridVision) ?? true
+        self.enableBackgroundPrewarm = try c.decodeIfPresent(Bool.self, forKey: .enableBackgroundPrewarm) ?? true
+        self.autoEnableElectronAccessibility = try c.decodeIfPresent(Bool.self, forKey: .autoEnableElectronAccessibility) ?? true
+        self.teachShortcutsFromSearch = try c.decodeIfPresent(Bool.self, forKey: .teachShortcutsFromSearch) ?? true
+        self.highlightMuscleMemoryBadges = try c.decodeIfPresent(Bool.self, forKey: .highlightMuscleMemoryBadges) ?? true
+        self.maxVisibleHints = try c.decodeIfPresent(Int.self, forKey: .maxVisibleHints) ?? 96
+        self.scrollSpeed = try c.decodeIfPresent(Double.self, forKey: .scrollSpeed) ?? 1.0
+        self.localLLMEndpoint = try c.decodeIfPresent(String.self, forKey: .localLLMEndpoint) ?? "http://127.0.0.1:11434/v1/chat/completions"
+        self.localLLMModel = try c.decodeIfPresent(String.self, forKey: .localLLMModel) ?? "qwen2.5:3b"
+        self.enableLocalLLMRouter = try c.decodeIfPresent(Bool.self, forKey: .enableLocalLLMRouter) ?? false
     }
 
     public static let `default` = KeyPilotSettings()
