@@ -3,8 +3,10 @@ import CoreGraphics
 import Foundation
 import KeyPilotCore
 
-/// Synthesizes real macOS mouse clicks, smooth Pick & Drop drag trajectories,
+/// Synthesizes rock-solid macOS mouse clicks, smooth Pick & Drop drag trajectories,
 /// 60Hz inertial trackpad-like scroll bursts, text typing, and clipboard updates.
+/// Uses `.privateState` + explicit empty modifier flags + `CGWarpMouseCursorPosition`
+/// so Electron, WebKit, SwiftUI, AppKit, and Canvas apps never drop or mis-modify clicks.
 final class ActionSynthesizer: @unchecked Sendable {
     /// Tag embedded in synthetic CGEvent userData so GlobalEventInterceptor ignores our own events.
     static let syntheticEventTag: Int64 = 0x4B50_494C // "KPIL"
@@ -12,21 +14,46 @@ final class ActionSynthesizer: @unchecked Sendable {
     private let physics = SmoothScrollPhysics()
     private let workQueue = DispatchQueue(label: "dev.keypilot.synthesizer", qos: .userInteractive)
 
-    func performClick(at point: ScreenPoint, kind: ClickActionKind = .leftClick) {
+    func performClick(
+        at point: ScreenPoint,
+        kind: ClickActionKind = .leftClick,
+        targetPid: Int32 = 0,
+        preDelayMs: Int = 28,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
         let pt = point.cgPoint
         workQueue.async {
-            let source = CGEventSource(stateID: .hidSystemState)
-            // Move pointer first so hover-sensitive controls (Electron/web dropdowns) register cleanly
+            // Ensure overlay order-out has settled with WindowServer before clicking
+            if preDelayMs > 0 {
+                usleep(useconds_t(preDelayMs * 1000))
+            }
+
+            // Ensure target app is active so macOS doesn't eat the click just to activate the window
+            if targetPid > 0,
+               let app = NSRunningApplication(processIdentifier: targetPid),
+               !app.isActive {
+                app.activate(options: [])
+                usleep(35_000)
+            }
+
+            // Use .privateState and clear flags = [] so residual keyboard modifiers never turn a click into Cmd+Click / Shift+Click!
+            let source = CGEventSource(stateID: .privateState)
+
+            // Physically warp pointer AND post mouseMoved so hover-sensitive controls (Electron/Chrome/SwiftUI) update hit-test
+            CGWarpMouseCursorPosition(pt)
+            CGAssociateMouseAndMouseCursorPosition(1)
             if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.flags = []
                 move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 move.post(tap: .cghidEventTap)
             }
 
             if kind == .hoverOnly {
+                if let completion { DispatchQueue.main.async { completion() } }
                 return
             }
 
-            usleep(12_000) // 12ms hover settle
+            usleep(25_000) // 25ms hover & tracking-area settle
 
             switch kind {
             case .leftClick:
@@ -42,29 +69,40 @@ final class ActionSynthesizer: @unchecked Sendable {
             case .hoverOnly:
                 break
             }
+
+            usleep(20_000)
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
         }
     }
 
     /// Executes a smooth Pick & Drop drag from source to destination across interpolated waypoints.
-    func performDrag(trajectory: DragTrajectory) {
+    func performDrag(trajectory: DragTrajectory, completion: (@Sendable () -> Void)? = nil) {
         workQueue.async {
-            let source = CGEventSource(stateID: .hidSystemState)
+            usleep(28_000)
+            let source = CGEventSource(stateID: .privateState)
             let startPt = trajectory.source.cgPoint
 
+            CGWarpMouseCursorPosition(startPt)
             if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: startPt, mouseButton: .left) {
+                move.flags = []
                 move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 move.post(tap: .cghidEventTap)
             }
-            usleep(20_000)
+            usleep(25_000)
 
             if let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) {
+                down.flags = []
                 down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 down.post(tap: .cghidEventTap)
             }
-            usleep(35_000)
+            usleep(40_000)
 
             for wp in trajectory.waypoints.dropFirst() {
+                CGWarpMouseCursorPosition(wp.cgPoint)
                 if let drag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: wp.cgPoint, mouseButton: .left) {
+                    drag.flags = []
                     drag.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     drag.post(tap: .cghidEventTap)
                 }
@@ -73,8 +111,12 @@ final class ActionSynthesizer: @unchecked Sendable {
 
             let endPt = trajectory.destination.cgPoint
             if let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
+                up.flags = []
                 up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 up.post(tap: .cghidEventTap)
+            }
+            if let completion {
+                DispatchQueue.main.async { completion() }
             }
         }
     }
@@ -85,12 +127,14 @@ final class ActionSynthesizer: @unchecked Sendable {
         let pt = targetPoint.cgPoint
 
         workQueue.async {
-            let source = CGEventSource(stateID: .hidSystemState)
+            let source = CGEventSource(stateID: .privateState)
+            CGWarpMouseCursorPosition(pt)
             if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                move.flags = []
                 move.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                 move.post(tap: .cghidEventTap)
             }
-            usleep(6_000)
+            usleep(8_000)
 
             for frame in frames {
                 let py = Int32(frame.deltaY.rounded())
@@ -104,6 +148,7 @@ final class ActionSynthesizer: @unchecked Sendable {
                     wheel2: px,
                     wheel3: 0
                 ) {
+                    scroll.flags = []
                     scroll.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     scroll.post(tap: .cghidEventTap)
                 }
@@ -114,16 +159,18 @@ final class ActionSynthesizer: @unchecked Sendable {
 
     func typeText(_ text: String) {
         workQueue.async {
-            let source = CGEventSource(stateID: .hidSystemState)
+            let source = CGEventSource(stateID: .privateState)
             let utf16 = Array(text.utf16)
             for unit in utf16 {
                 var u = unit
                 if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true) {
+                    down.flags = []
                     down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
                     down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     down.post(tap: .cghidEventTap)
                 }
                 if let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                    up.flags = []
                     up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
                     up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     up.post(tap: .cghidEventTap)
@@ -150,12 +197,14 @@ final class ActionSynthesizer: @unchecked Sendable {
         clickCount: Int64
     ) {
         if let d = CGEvent(mouseEventSource: source, mouseType: down, mouseCursorPosition: point, mouseButton: button) {
+            d.flags = []
             d.setIntegerValueField(.mouseEventClickState, value: clickCount)
             d.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
             d.post(tap: .cghidEventTap)
         }
-        usleep(18_000)
+        usleep(35_000) // 35ms realistic human click dwell so Electron/Web/AppKit never drops it
         if let u = CGEvent(mouseEventSource: source, mouseType: up, mouseCursorPosition: point, mouseButton: button) {
+            u.flags = []
             u.setIntegerValueField(.mouseEventClickState, value: clickCount)
             u.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
             u.post(tap: .cghidEventTap)

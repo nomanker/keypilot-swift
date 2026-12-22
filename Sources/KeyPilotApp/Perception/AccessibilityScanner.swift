@@ -6,6 +6,7 @@ import KeyPilotCore
 /// Channel A: High-speed Accessibility Tree scanner with Electron/Chromium AXManualAccessibility auto-enabler.
 final class AccessibilityScanner: @unchecked Sendable {
     private let lock = NSLock()
+    private var liveElementRefs: [String: AXUIElement] = [:]
     private var liveSliderRefs: [String: AXUIElement] = [:]
 
     private static let interactiveRoles: Set<String> = [
@@ -25,8 +26,6 @@ final class AccessibilityScanner: @unchecked Sendable {
         "AXTab",
         "AXDisclosureTriangle",
         "AXSegmentedControl",
-        "AXCell",
-        "AXRow",
         "AXIncrementor",
         "AXColorWell"
     ]
@@ -73,7 +72,9 @@ final class AccessibilityScanner: @unchecked Sendable {
         let deadline = CFAbsoluteTimeGetCurrent() + budgetMs / 1000.0
         var visited = 0
         var results: [UIElement] = []
+        var elemRefs: [String: AXUIElement] = [:]
         var sliderRefs: [String: AXUIElement] = [:]
+        let clipBounds = context.windowFrame.isEmpty ? context.screenFrame : context.windowFrame
 
         // BFS traversal ensures top-level toolbars, tabs, and visible controls are captured before deep DOM subtrees
         var queue: [(element: AXUIElement, depth: Int)] = rootCandidates.map { ($0, 0) }
@@ -91,14 +92,22 @@ final class AccessibilityScanner: @unchecked Sendable {
             let subrole = readString(node, kAXSubroleAttribute)
             let frame = readFrame(node)
 
-            // Skip completely off-screen branches when container has valid frame outside screen
-            if let frame, !frame.isEmpty, !context.screenFrame.isEmpty {
-                if frame.intersection(context.screenFrame).isEmpty && depth > 1 {
+            // Skip completely off-screen or scrolled-out branches outside active window
+            if let frame, !frame.isEmpty, !clipBounds.isEmpty {
+                let inter = frame.intersection(clipBounds)
+                if inter.isEmpty && depth > 1 {
                     continue
                 }
             }
 
-            if let frame, !frame.isEmpty, shouldCollect(node: node, roleRaw: roleRaw, subrole: subrole) {
+            if let frame, !frame.isEmpty, shouldCollect(node: node, roleRaw: roleRaw, subrole: subrole, frame: frame, clipBounds: clipBounds) {
+                let clippedFrame = clipBounds.isEmpty ? frame : frame.intersection(clipBounds)
+                guard clippedFrame.width >= 8, clippedFrame.height >= 8 else {
+                    if depth < 14, let children = readChildren(node) {
+                        for child in children.prefix(80) { queue.append((child, depth + 1)) }
+                    }
+                    continue
+                }
                 let mappedRole = mapRole(roleRaw: roleRaw, subrole: subrole)
                 let title = bestTitle(for: node)
                 let axId = readString(node, kAXIdentifierAttribute)
@@ -119,7 +128,7 @@ final class AccessibilityScanner: @unchecked Sendable {
                     id: elemId,
                     channel: .accessibility,
                     role: mappedRole,
-                    frame: frame,
+                    frame: clippedFrame,
                     title: title,
                     axIdentifier: axId,
                     axRoleRaw: roleRaw,
@@ -133,6 +142,7 @@ final class AccessibilityScanner: @unchecked Sendable {
                     sliderMax: sliderMax
                 )
                 results.append(uiElem)
+                elemRefs[elemId] = node
                 if mappedRole == .slider {
                     sliderRefs[elemId] = node
                 }
@@ -148,10 +158,37 @@ final class AccessibilityScanner: @unchecked Sendable {
         }
 
         lock.lock()
+        liveElementRefs = elemRefs
         liveSliderRefs = sliderRefs
         lock.unlock()
 
         return results
+    }
+
+    /// Attempts native AXPress on an accessibility control (reliable for window controls, checkboxes, popups, native buttons).
+    @discardableResult
+    func performAXPress(elementId: String) -> Bool {
+        lock.lock()
+        let ref = liveElementRefs[elementId]
+        lock.unlock()
+        guard let ref else { return false }
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(ref, &actionsRef) == .success,
+              let actions = actionsRef as? [String],
+              actions.contains(kAXPressAction) else {
+            return false
+        }
+        return AXUIElementPerformAction(ref, kAXPressAction as CFString) == .success
+    }
+
+    /// Requests keyboard focus on a scanned text field/area after clicking it.
+    @discardableResult
+    func focusElement(elementId: String) -> Bool {
+        lock.lock()
+        let ref = liveElementRefs[elementId]
+        lock.unlock()
+        guard let ref else { return false }
+        return AXUIElementSetAttributeValue(ref, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
     @discardableResult
@@ -165,9 +202,22 @@ final class AccessibilityScanner: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private func shouldCollect(node: AXUIElement, roleRaw: String, subrole: String?) -> Bool {
+    private func shouldCollect(
+        node: AXUIElement,
+        roleRaw: String,
+        subrole: String?,
+        frame: ScreenRect,
+        clipBounds: ScreenRect
+    ) -> Bool {
+        // Require the element to be meaningfully visible inside the active window (skip scrolled-away items)
+        if !clipBounds.isEmpty && roleRaw != kAXScrollAreaRole {
+            let visibleRatio = frame.intersection(clipBounds).area / max(1.0, frame.area)
+            if visibleRatio < 0.30 {
+                return false
+            }
+        }
+
         if Self.interactiveRoles.contains(roleRaw) {
-            // Skip container AXTabGroup/AXOutline themselves, collect their children instead
             if roleRaw == kAXTabGroupRole || roleRaw == kAXOutlineRole {
                 return false
             }
@@ -176,8 +226,9 @@ final class AccessibilityScanner: @unchecked Sendable {
         if let subrole, subrole == "AXCloseButton" || subrole == "AXMinimizeButton" || subrole == "AXFullScreenButton" || subrole == "AXTabButton" {
             return true
         }
-        // Check if a generic AXGroup/AXStaticText exposes AXPress action (common in SwiftUI/Web/Electron)
-        if roleRaw == kAXGroupRole || roleRaw == kAXStaticTextRole || roleRaw == kAXImageRole {
+        // Only collect compact clickable rows/cells/groups/images that explicitly expose AXPress and are not huge layout wrappers
+        if roleRaw == kAXGroupRole || roleRaw == kAXStaticTextRole || roleRaw == kAXImageRole || roleRaw == "AXRow" || roleRaw == "AXCell" {
+            guard frame.width <= 460 && frame.height <= 96 else { return false }
             var actionsRef: CFArray?
             if AXUIElementCopyActionNames(node, &actionsRef) == .success,
                let actions = actionsRef as? [String],

@@ -220,6 +220,16 @@ public struct UIElement: Identifiable, Codable, Equatable, Hashable, Sendable {
         }
         return role.rawValue
     }
+
+    /// Optimal click coordinate in Quartz screen space.
+    /// Wide list rows often have interactive text/icons on the left and empty padding in the middle.
+    public var preferredClickPoint: ScreenPoint {
+        if role == .listItem && frame.width > 200 {
+            let x = frame.minX + min(frame.width * 0.35, 96.0)
+            return ScreenPoint(x: x, y: frame.center.y)
+        }
+        return frame.center
+    }
 }
 
 /// Hint badge allocated to a specific visible UI element.

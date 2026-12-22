@@ -10,54 +10,59 @@ struct CapturedScreenFrame: Sendable {
     let perceptualHash: UInt64
 }
 
-/// Modern ScreenCaptureKit window/display capture service for Channel B (OCR) & Channel C (Vision Icons).
-/// Gracefully returns `nil` if Screen Recording permission is not granted yet.
+/// Modern ScreenCaptureKit display-region capture service for Channel B (OCR) & Channel C (Vision Icons).
+/// Captures the active display cropped via `sourceRect` to the focused window (excluding KeyPilot's own overlay),
+/// guaranteeing pixel-exact 1:1 Quartz coordinates with ZERO window drop-shadow offset AND capturing popovers/menus!
 final class ScreenCaptureService: @unchecked Sendable {
     func captureActiveWindow(for context: AppContext) async -> CapturedScreenFrame? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let ownPid = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPid }
 
-            // Prefer exact matching window of the frontmost app
-            let targetWindow = content.windows.first { win in
-                win.owningApplication?.processID == context.pid
-                    && win.isOnScreen
-                    && win.frame.width >= 80
-                    && win.frame.height >= 60
-                    && (context.windowFrame.isEmpty || ScreenRect(win.frame).iou(with: context.windowFrame) > 0.35)
-            } ?? content.windows.first { win in
-                win.owningApplication?.processID == context.pid
-                    && win.isOnScreen
-                    && win.frame.width >= 120
-                    && win.frame.height >= 80
-            }
+            // Find the display containing the active window
+            let targetDisplay = content.displays.first(where: {
+                ScreenRect($0.frame).contains(context.windowFrame.center)
+            }) ?? content.displays.first
 
-            let filter: SCContentFilter
-            let captureRect: ScreenRect
-            if let win = targetWindow {
-                filter = SCContentFilter(desktopIndependentWindow: win)
-                captureRect = ScreenRect(win.frame)
-            } else if let display = content.displays.first(where: { ScreenRect($0.frame).contains(context.windowFrame.center) }) ?? content.displays.first {
-                // Exclude KeyPilot's own overlay windows from capture
-                let ownPid = ProcessInfo.processInfo.processIdentifier
-                let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPid }
-                filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-                captureRect = ScreenRect(display.frame)
+            guard let display = targetDisplay else { return nil }
+            let displayRect = ScreenRect(display.frame)
+
+            // Crop cleanly to the active window clamped inside the display bounds (no shadow margin distortion!)
+            let clampedWindow: ScreenRect
+            if !context.windowFrame.isEmpty {
+                let inter = context.windowFrame.intersection(displayRect)
+                clampedWindow = (inter.width >= 80 && inter.height >= 60) ? inter : displayRect
             } else {
-                return nil
+                clampedWindow = displayRect
             }
 
+            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
             let config = SCStreamConfiguration()
-            // Cap capture to 1x logical points (sufficient for crisp OCR & icons while 4x faster than 2x Retina)
-            config.width = max(64, min(2560, Int(captureRect.width)))
-            config.height = max(64, min(1600, Int(captureRect.height)))
+            // sourceRect is relative to the display's top-left origin in logical points
+            let localSourceRect = CGRect(
+                x: clampedWindow.minX - displayRect.minX,
+                y: clampedWindow.minY - displayRect.minY,
+                width: clampedWindow.width,
+                height: clampedWindow.height
+            )
+            config.sourceRect = localSourceRect
+            config.scalesToFit = true
             config.showsCursor = false
             config.capturesAudio = false
+            config.ignoreShadowsDisplay = true
+
+            // Preserve exact aspect ratio (uniform scale <= 1.0 if window exceeds 1920px wide)
+            let maxDim = 1920.0
+            let scale = min(1.0, maxDim / max(1.0, max(clampedWindow.width, clampedWindow.height)))
+            config.width = max(64, Int((clampedWindow.width * scale).rounded()))
+            config.height = max(64, Int((clampedWindow.height * scale).rounded()))
 
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             let hash = computePerceptualHash(image)
-            return CapturedScreenFrame(image: image, quartzFrame: captureRect, perceptualHash: hash)
+            return CapturedScreenFrame(image: image, quartzFrame: clampedWindow, perceptualHash: hash)
         } catch {
             return nil
         }

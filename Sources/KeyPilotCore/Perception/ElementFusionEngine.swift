@@ -86,10 +86,11 @@ public final class ElementFusionEngine: Sendable {
 
         let sliders = (axElements + visionIconElements).filter { $0.isSlider || $0.role == .slider }
 
-        // 2. Filter candidate interactive targets per channel
+        // 2. Filter candidate interactive targets per channel (exclude long non-clickable OCR prose blocks from click hints; they stay in ocrElements for Text Copy mode)
         let cleanAX = axElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
             .filter { $0.role != .scrollArea && $0.isEnabled }
-        let cleanOCR = ocrElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
+        let allCleanOCR = ocrElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
+        let cleanOCR = allCleanOCR.filter { $0.role != .textBlock }
         let cleanIcons = visionIconElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
 
         // 3. Channel A (AX) is authoritative; enrich unlabeled AX buttons using enclosed OCR text
@@ -151,10 +152,10 @@ public final class ElementFusionEngine: Sendable {
             interactiveElements: deduped,
             scrollableAreas: scrollAreas,
             sliders: sliders,
-            ocrElements: cleanOCR,
+            ocrElements: allCleanOCR,
             menuItems: menuItems,
             axCount: cleanAX.count,
-            ocrCount: cleanOCR.count,
+            ocrCount: allCleanOCR.count,
             visionIconCount: cleanIcons.count,
             fusionLatencyMs: elapsedMs
         )

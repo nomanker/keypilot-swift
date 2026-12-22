@@ -524,8 +524,6 @@ final class KeyPilotController: ObservableObject {
         guard let context = activeSnapshot?.context else { return }
 
         // ★ CORE MUSCLE MEMORY PERSISTENCE ★
-        // Lock this exact shortcut code to this element's semantic fingerprint so next time
-        // the user presses the exact same shortcut!
         let learn = memoryStore.recordHintTrigger(
             element: hint.element,
             fingerprint: hint.fingerprint,
@@ -545,13 +543,39 @@ final class KeyPilotController: ObservableObject {
             recordedStepCount = macroEngine.recordedStepCount
         }
 
-        // Dismiss overlay BEFORE posting click so click lands directly on target window
+        // 1. Clear any existing toast and fully hide overlay FIRST so WindowServer hit-tests directly onto the target app
+        toastTimer?.invalidate()
+        toastText = nil
         handleTransition(quasimode.forceDismiss())
-        synthesizer.performClick(at: hint.element.frame.center, kind: actionKind)
+        overlayController.hide()
 
-        if learn.isNewlyLearned {
-            let label = String(hint.element.displayLabel.prefix(16))
-            showToast("★ 已记住「\(label)」→ 快捷键 [\(learn.binding.code)]")
+        let clickPoint = hint.element.preferredClickPoint
+        let label = String(hint.element.displayLabel.prefix(16))
+        let newlyLearnedCode = learn.isNewlyLearned ? learn.binding.code : nil
+
+        // 2. For native window controls (close/minimize/fullscreen), AXPress is instant & infallible;
+        //    for everything else, warp cursor + clean privateState CGEvent click + AX focus assist for text fields!
+        if actionKind == .leftClick,
+           hint.element.channel == .accessibility,
+           hint.element.role == .windowControl,
+           perceptionCoordinator.axScanner.performAXPress(elementId: hint.element.id) {
+            if let code = newlyLearnedCode {
+                showToast("★ 已记住「\(label)」→ 快捷键 [\(code)]")
+            }
+            return
+        }
+
+        synthesizer.performClick(at: clickPoint, kind: actionKind, targetPid: context.pid, preDelayMs: 28) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if hint.element.channel == .accessibility && hint.element.role == .textField {
+                    _ = self.perceptionCoordinator.axScanner.focusElement(elementId: hint.element.id)
+                }
+                // 3. Only display learning toast AFTER the click has completely landed!
+                if let code = newlyLearnedCode {
+                    self.showToast("★ 已记住「\(label)」→ 快捷键 [\(code)]")
+                }
+            }
         }
     }
 
@@ -656,11 +680,21 @@ final class KeyPilotController: ObservableObject {
             }
 
             handleTransition(quasimode.forceDismiss())
-            synthesizer.performClick(at: hint.element.frame.center, kind: actionKind)
+            overlayController.hide()
+            let shouldTeach = settingsStore.settings.teachShortcutsFromSearch
+            let label = String(hint.element.displayLabel.prefix(16))
+            let learnedCode = learned.binding.code
 
-            if settingsStore.settings.teachShortcutsFromSearch {
-                let label = String(hint.element.displayLabel.prefix(16))
-                showToast("★ 下次按 [\(learned.binding.code)] 直达「\(label)」", duration: 2.0)
+            synthesizer.performClick(at: hint.element.preferredClickPoint, kind: actionKind, targetPid: context.pid, preDelayMs: 28) { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if hint.element.channel == .accessibility && hint.element.role == .textField {
+                        _ = self.perceptionCoordinator.axScanner.focusElement(elementId: hint.element.id)
+                    }
+                    if shouldTeach {
+                        self.showToast("★ 下次按 [\(learnedCode)] 直达「\(label)」", duration: 2.0)
+                    }
+                }
             }
 
         case .menuItem(let menu):
