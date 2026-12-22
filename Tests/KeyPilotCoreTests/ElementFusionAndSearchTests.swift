@@ -98,4 +98,39 @@ struct ElementFusionAndSearchTests {
         let range = grouping.extractRange(startCode: blocks[0].code, endCode: blocks[1].code, blocks: blocks)
         #expect(range == "第一段第一行\n第一段第二行\n\n第二段独立内容")
     }
+
+    @Test("Tab bar keeps distinct tabs separate while merging sidebar rows and suppressing terminal prose")
+    func tabBarSidebarAndProseFiltering() {
+        let fusion = ElementFusionEngine()
+        let ocr: [UIElement] = [
+            // Distinct top tabs (y = 45, separated by >= 30pt)
+            UIElement(id: "t1", channel: .ocr, role: .button, frame: ScreenRect(x: 240, y: 40, width: 42, height: 18), title: "电脑"),
+            UIElement(id: "t2", channel: .ocr, role: .button, frame: ScreenRect(x: 320, y: 40, width: 42, height: 18), title: "监工"),
+            UIElement(id: "t3", channel: .ocr, role: .button, frame: ScreenRect(x: 410, y: 40, width: 150, height: 18), title: "Blender渲染架构讨论"),
+            // Split Chinese tab title touching (gap = 4pt) -> should merge into 1 tab!
+            UIElement(id: "t4a", channel: .ocr, role: .button, frame: ScreenRect(x: 920, y: 40, width: 60, height: 18), title: "应用快速"),
+            UIElement(id: "t4b", channel: .ocr, role: .button, frame: ScreenRect(x: 984, y: 40, width: 32, height: 18), title: "切换"),
+            // Left sidebar row split into 2 fragments (gap = 20pt) -> should merge into ONE row badge!
+            UIElement(id: "s1a", channel: .ocr, role: .button, frame: ScreenRect(x: 20, y: 520, width: 80, height: 16), title: "termbridge"),
+            UIElement(id: "s1b", channel: .ocr, role: .button, frame: ScreenRect(x: 120, y: 520, width: 52, height: 16), title: "收藏夹"),
+            // Dense terminal prose in middle body -> should be suppressed from click hints!
+            UIElement(id: "p1", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 300, y: 300, width: 560, height: 18), title: "1. OCR 与视觉图标存在约 30~60pt 的窗口阴影坐标偏移（最大元凶）"),
+            UIElement(id: "p2", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 300, y: 326, width: 520, height: 18), title: "原来 ScreenCaptureKit 截图时把窗口四周透明阴影一并算进图幅"),
+            UIElement(id: "p3", channel: .ocr, role: .button, frame: ScreenRect(x: 300, y: 352, width: 60, height: 18), title: "36403")
+        ]
+
+        let snapshot = fusion.fuse(context: ctx, axElements: [], ocrElements: ocr, visionIconElements: [])
+        let titles = snapshot.interactiveElements.map(\.title)
+
+        #expect(titles.contains("电脑"))
+        #expect(titles.contains("监工"))
+        #expect(titles.contains("Blender渲染架构讨论"))
+        #expect(titles.contains("应用快速切换"))
+        // Sidebar row merged into 1 single item
+        let sidebarHits = snapshot.interactiveElements.filter { $0.frame.center.x < 220 && abs($0.frame.center.y - 528) < 12 }
+        #expect(sidebarHits.count == 1)
+        #expect(sidebarHits.first?.title.contains("收藏夹") == true)
+        // Terminal prose & stray inline log token suppressed from click hints
+        #expect(!titles.contains("36403"))
+    }
 }

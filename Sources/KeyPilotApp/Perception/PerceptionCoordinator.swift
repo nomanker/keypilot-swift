@@ -87,10 +87,9 @@ final class PerceptionCoordinator: @unchecked Sendable {
 
         if let cached,
            isSameWindow,
-           Date().timeIntervalSince(cached.capturedAt) < 2.8 {
+           Date().timeIntervalSince(cached.capturedAt) < 4.5 {
             lastLookupLatencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-            // Trigger subtle background refresh if cache is >0.8s old so anything freshly rendered appears seamlessly
-            if Date().timeIntervalSince(cached.capturedAt) > 0.8 {
+            if Date().timeIntervalSince(cached.capturedAt) > 1.2 {
                 Task.detached(priority: .userInitiated) { [weak self] in
                     if let fresh = await self?.runFullTriChannelScan(context: context, settings: settings) {
                         onEnriched(fresh)
@@ -118,13 +117,14 @@ final class PerceptionCoordinator: @unchecked Sendable {
 
         storeCache(snapshot: initial, frameHash: 0)
 
-        // Enrich asynchronously with Channel B (Vision OCR) & Channel C (Vision Icon Detection)
+        // Enrich asynchronously with Channel B (Accurate Dark-Mode OCR) & Channel C (Chrome-Scoped Vision Icons)
         if settings.enableHybridVision {
+            let includeCenter = axElements.count < 16
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else { return }
                 if let frame = await self.captureService.captureActiveWindow(for: context) {
-                    let ocr = self.ocrScanner.scan(frame: frame, fastMode: true)
-                    let icons = self.iconDetector.detect(frame: frame)
+                    let ocr = self.ocrScanner.scan(frame: frame, includeCenterBody: includeCenter)
+                    let icons = self.iconDetector.detect(frame: frame, excludingOCRRects: ocr.map(\.frame))
                     let enriched = self.fusionEngine.fuse(
                         context: context,
                         axElements: axElements,
@@ -199,8 +199,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var ocrElements: [UIElement] = []
         var iconElements: [UIElement] = []
         if let f = capturedFrame {
-            ocrElements = ocrScanner.scan(frame: f, fastMode: true)
-            iconElements = iconDetector.detect(frame: f)
+            ocrElements = ocrScanner.scan(frame: f, includeCenterBody: axElements.count < 16)
+            iconElements = iconDetector.detect(frame: f, excludingOCRRects: ocrElements.map(\.frame))
         }
 
         let fused = fusionEngine.fuse(
@@ -224,8 +224,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var hash: UInt64 = 0
 
         if settings.enableHybridVision, let f = await captureService.captureActiveWindow(for: context) {
-            ocrElements = ocrScanner.scan(frame: f, fastMode: true)
-            iconElements = iconDetector.detect(frame: f)
+            ocrElements = ocrScanner.scan(frame: f, includeCenterBody: axElements.count < 16)
+            iconElements = iconDetector.detect(frame: f, excludingOCRRects: ocrElements.map(\.frame))
             hash = f.perceptualHash
         }
 

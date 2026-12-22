@@ -7,10 +7,10 @@ import Vision
 
 /// Channel C: On-device Visual Icon & Non-Text UI Control Detector.
 /// Combines:
-/// 1. Optional user-supplied CoreML UI model (`~/.config/keypilot/models/ui-detector.mlpackage`, e.g. OmniParser/YOLO-UI)
-/// 2. Apple Vision `VNDetectRectanglesRequest` (buttons, checkboxes, inputs, sliders)
-/// 3. Fast local edge-energy connected-component icon finder for standalone icons (×, ⚙, 🔍, avatars, play/pause)
-///    with zero external model downloads required!
+/// 1. Optional user-supplied CoreML UI model (`~/.config/keypilot/models/ui-detector.mlpackage`)
+/// 2. Apple Vision `VNDetectRectanglesRequest` (crisp bordered buttons, inputs, cards, sliders)
+/// 3. Chrome-band-scoped icon detector (top toolbar, edge icon rails, bottom bar) that strictly
+///    excludes OCR text lines so it NEVER spams false badges over terminal/document prose!
 final class VisionIconDetector: @unchecked Sendable {
     private let coreMLModel: VNCoreMLModel?
 
@@ -30,19 +30,20 @@ final class VisionIconDetector: @unchecked Sendable {
         }
     }
 
-    func detect(frame: CapturedScreenFrame) -> [UIElement] {
+    func detect(frame: CapturedScreenFrame, excludingOCRRects: [ScreenRect] = []) -> [UIElement] {
         var detected: [UIElement] = []
 
-        // 1. Optional CoreML OmniParser/YOLO UI detector if user installed one
+        // 1. Optional CoreML OmniParser/YOLO UI detector if installed
         if let coreMLModel {
             detected.append(contentsOf: runCoreMLDetector(model: coreMLModel, frame: frame))
         }
 
-        // 2. Built-in Vision rectangle UI detector (buttons, inputs, cards, sliders)
+        // 2. Built-in Vision rectangle UI detector (bordered buttons, inputs, pills, sliders)
         detected.append(contentsOf: runVisionRectangleDetector(frame: frame))
 
-        // 3. Built-in lightweight edge-contrast icon cluster detector (catches unlabeled 16..56pt icons)
-        detected.append(contentsOf: runFastIconBlobDetector(frame: frame))
+        // 3. Chrome-scoped icon blob detector (ONLY top toolbar/tab bar, narrow edge rails, bottom bar)
+        //    strictly skipping any cluster embedded in or right next to an OCR text line!
+        detected.append(contentsOf: runChromeIconDetector(frame: frame, excludingOCRRects: excludingOCRRects))
 
         return detected
     }
@@ -86,12 +87,12 @@ final class VisionIconDetector: @unchecked Sendable {
 
     private func runVisionRectangleDetector(frame: CapturedScreenFrame) -> [UIElement] {
         let req = VNDetectRectanglesRequest()
-        req.maximumObservations = 48
-        req.minimumConfidence = 0.55
+        req.maximumObservations = 36
+        req.minimumConfidence = 0.62
         req.minimumAspectRatio = 0.08
         req.maximumAspectRatio = 1.0
         req.minimumSize = 0.015
-        req.quadratureTolerance = 12.0
+        req.quadratureTolerance = 10.0
 
         let handler = VNImageRequestHandler(cgImage: frame.image, options: [:])
         guard (try? handler.perform([req])) != nil,
@@ -108,15 +109,15 @@ final class VisionIconDetector: @unchecked Sendable {
             let box = obs.boundingBox
             let rw = Double(box.size.width) * w
             let rh = Double(box.size.height) * h
-            // Keep UI-sized rectangular controls (buttons, inputs, sliders), skip whole panes
-            guard rw >= 14, rh >= 12, rw <= 420, rh <= 90 else { return nil }
+            // Keep realistic button/tab/input/slider rectangles, ignore huge panels & tiny artifacts
+            guard rw >= 18, rh >= 14, rw <= 340, rh <= 64 else { return nil }
             let rect = ScreenRect(
                 x: originX + Double(box.origin.x) * w,
                 y: originY + Double(1.0 - box.origin.y - box.size.height) * h,
                 width: rw,
                 height: rh
             )
-            let isLikelySlider = rw >= 90 && rh <= 20 && (rw / max(1, rh)) >= 5.5
+            let isLikelySlider = rw >= 90 && rh <= 18 && (rw / max(1, rh)) >= 6.0
             return UIElement(
                 id: "vrect-\(idx)",
                 channel: .visionIcon,
@@ -129,9 +130,9 @@ final class VisionIconDetector: @unchecked Sendable {
         }
     }
 
-    /// Ultra-fast (~6ms) downsampled gradient connected-component detector for standalone unlabeled toolbar/sidebar icons.
-    private func runFastIconBlobDetector(frame: CapturedScreenFrame) -> [UIElement] {
-        // Downscale to a compact grid (1 cell = ~4pt) so BFS connected-components finishes in milliseconds.
+    /// Detects isolated standalone icons ONLY inside UI chrome strips (top bar, narrow left/right rails, bottom bar)
+    /// and strictly rejects anything overlapping or adjacent on the same line as an OCR text label.
+    private func runChromeIconDetector(frame: CapturedScreenFrame, excludingOCRRects: [ScreenRect]) -> [UIElement] {
         let gridW = max(32, min(320, Int(frame.quartzFrame.width / 4.0)))
         let gridH = max(32, min(200, Int(frame.quartzFrame.height / 4.0)))
         guard gridW >= 16, gridH >= 16 else { return [] }
@@ -152,9 +153,8 @@ final class VisionIconDetector: @unchecked Sendable {
         ctx.interpolationQuality = .medium
         ctx.draw(frame.image, in: CGRect(x: 0, y: 0, width: gridW, height: gridH))
 
-        // Build binary edge mask where local gradient exceeds threshold (captures icons against solid toolbars/bars)
         var edge = [Bool](repeating: false, count: gridW * gridH)
-        let gradThreshold = 34
+        let gradThreshold = 40
         for y in 1..<(gridH - 1) {
             let row = y * gridW
             for x in 1..<(gridW - 1) {
@@ -167,10 +167,10 @@ final class VisionIconDetector: @unchecked Sendable {
             }
         }
 
-        // 4-connected BFS clustering on edge cells
+        let wf = frame.quartzFrame
+        let scaleX = wf.width / Double(gridW)
+        let scaleY = wf.height / Double(gridH)
         var visited = [Bool](repeating: false, count: gridW * gridH)
-        let scaleX = frame.quartzFrame.width / Double(gridW)
-        let scaleY = frame.quartzFrame.height / Double(gridH)
         var icons: [UIElement] = []
         var stack: [(Int, Int)] = []
         stack.reserveCapacity(128)
@@ -192,9 +192,8 @@ final class VisionIconDetector: @unchecked Sendable {
                     if cx > maxX { maxX = cx }
                     if cy < minY { minY = cy }
                     if cy > maxY { maxY = cy }
-                    if pixelCount > 220 { break } // Too big to be a compact icon
+                    if pixelCount > 160 { break }
 
-                    // Connect within 1-cell neighborhood (including diagonals so dashed icons merge cleanly)
                     for ny in max(1, cy - 1)...min(gridH - 2, cy + 1) {
                         let nRow = ny * gridW
                         for nx in max(1, cx - 1)...min(gridW - 2, cx + 1) {
@@ -207,20 +206,34 @@ final class VisionIconDetector: @unchecked Sendable {
                     }
                 }
 
-                guard pixelCount >= 4, pixelCount <= 180 else { continue }
+                guard pixelCount >= 5, pixelCount <= 120 else { continue }
                 let bw = Double(maxX - minX + 1) * scaleX
                 let bh = Double(maxY - minY + 1) * scaleY
-                // Filter to typical icon proportions: 14pt..58pt square-ish controls
-                guard bw >= 14, bh >= 14, bw <= 58, bh <= 58 else { continue }
+                guard bw >= 14, bh >= 14, bw <= 44, bh <= 44 else { continue }
                 let aspect = bw / max(1.0, bh)
-                guard aspect >= 0.45 && aspect <= 2.2 else { continue }
+                guard aspect >= 0.55 && aspect <= 1.8 else { continue }
 
                 let rect = ScreenRect(
-                    x: frame.quartzFrame.minX + Double(minX) * scaleX,
-                    y: frame.quartzFrame.minY + Double(minY) * scaleY,
+                    x: wf.minX + Double(minX) * scaleX,
+                    y: wf.minY + Double(minY) * scaleY,
                     width: bw,
                     height: bh
                 )
+
+                // ONLY keep icon blobs inside UI chrome strips (top 72pt, bottom 48pt, or narrow 56pt left/right edge rails)
+                let inTopChrome = (rect.center.y - wf.minY) <= 72.0
+                let inBottomChrome = (wf.maxY - rect.center.y) <= 48.0
+                let inEdgeIconRail = (rect.center.x - wf.minX) <= 56.0 || (wf.maxX - rect.center.x) <= 56.0
+                guard inTopChrome || inBottomChrome || inEdgeIconRail else { continue }
+
+                // Reject any blob embedded in or directly beside an OCR text label (e.g. sidebar status dots `●` next to text)
+                let nearText = excludingOCRRects.contains { textRect in
+                    let sameRow = abs(textRect.center.y - rect.center.y) <= max(12.0, textRect.height * 0.85)
+                    let horizNear = rect.maxX >= textRect.minX - 24.0 && rect.minX <= textRect.maxX + 16.0
+                    return (sameRow && horizNear) || rect.iou(with: textRect) > 0.10
+                }
+                if nearText { continue }
+
                 icons.append(
                     UIElement(
                         id: "vicon-\(icons.count)",
@@ -231,7 +244,7 @@ final class VisionIconDetector: @unchecked Sendable {
                         confidence: 0.65
                     )
                 )
-                if icons.count >= 64 { return icons }
+                if icons.count >= 28 { return icons }
             }
         }
         return icons

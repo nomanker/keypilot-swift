@@ -9,7 +9,7 @@ public struct FusedPerceptionSnapshot: Equatable, Sendable {
     public let scrollableAreas: [UIElement]
     /// Sliders/progress bars discovered via AX or Vision.
     public let sliders: [UIElement]
-    /// Raw OCR elements kept intact for OCR Text-Block Copy mode.
+    /// Full OCR text elements (including prose lines) kept intact for OCR Text-Block Copy & Search modes.
     public let ocrElements: [UIElement]
     /// Menu bar commands from active app.
     public let menuItems: [UIElement]
@@ -49,6 +49,8 @@ public struct FusedPerceptionSnapshot: Equatable, Sendable {
 
 /// Fuses UI elements from Accessibility Tree (Channel A), Vision OCR (Channel B),
 /// and Visual Icon/Edge Detector (Channel C) into a single clean, deduplicated UI map.
+/// Includes smart horizontal OCR line repair (repairs split tabs & suppresses multi-chunk terminal prose)
+/// and sidebar row merging (1 crisp badge per sidebar item instead of stacked duplicates).
 public final class ElementFusionEngine: Sendable {
     public let iouThreshold: Double
     public let minElementSize: Double
@@ -67,11 +69,11 @@ public final class ElementFusionEngine: Sendable {
     ) -> FusedPerceptionSnapshot {
         let start = CFAbsoluteTimeGetCurrent()
         let screenBounds = context.screenFrame
+        let winFrame = context.windowFrame.isEmpty ? screenBounds : context.windowFrame
 
         // 1. Separate specialized AX elements (scrollable containers & sliders)
         var scrollAreas = axElements.filter { $0.isScrollable || $0.role == .scrollArea }
         if scrollAreas.isEmpty && !context.windowFrame.isEmpty {
-            // Always provide active window as fallback scroll target for non-AX apps (games, remote desktop, canvas)
             scrollAreas.append(
                 UIElement(
                     id: "fallback-window-scroll",
@@ -86,27 +88,29 @@ public final class ElementFusionEngine: Sendable {
 
         let sliders = (axElements + visionIconElements).filter { $0.isSlider || $0.role == .slider }
 
-        // 2. Filter candidate interactive targets per channel (exclude long non-clickable OCR prose blocks from click hints; they stay in ocrElements for Text Copy mode)
+        // 2. Sanitize & repair OCR observations (merge touching fragments & sidebar rows before click filtering!)
         let cleanAX = axElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
             .filter { $0.role != .scrollArea && $0.isEnabled }
-        let allCleanOCR = ocrElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
-        let cleanOCR = allCleanOCR.filter { $0.role != .textBlock }
+        let rawCleanOCR = ocrElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
+        let repairedOCR = mergeAdjacentOCRFragments(rawCleanOCR, windowFrame: winFrame)
+
+        // Filter out non-clickable prose/terminal log lines from click hints (kept in `ocrElements` for Text Copy mode!)
+        let clickableOCR = repairedOCR.filter { isLikelyClickableOCR($0, allOCR: repairedOCR, windowFrame: winFrame) }
         let cleanIcons = visionIconElements.compactMap { sanitize($0, bounds: screenBounds, allowLarge: false) }
 
-        // 3. Channel A (AX) is authoritative; enrich unlabeled AX buttons using enclosed OCR text
+        // 3. Channel A (AX) is authoritative
         var accepted: [UIElement] = []
-        accepted.reserveCapacity(cleanAX.count + cleanOCR.count / 2 + cleanIcons.count / 2)
+        accepted.reserveCapacity(cleanAX.count + clickableOCR.count + cleanIcons.count)
 
         for ax in cleanAX {
-            // Suppress near-duplicate AX wrappers with identical bounds
-            if accepted.contains(where: { $0.frame.iou(with: ax.frame) > 0.82 && $0.role == ax.role }) {
+            if accepted.contains(where: { $0.frame.iou(with: ax.frame) > 0.80 && $0.role == ax.role }) {
                 continue
             }
             accepted.append(ax)
         }
 
-        // 4. Fuse Channel B (OCR): if an OCR box sits inside an existing AX box, enrich its title instead of duplicating
-        for ocr in cleanOCR {
+        // 4. Fuse Channel B (clickable OCR): enrich unlabeled AX buttons instead of duplicating
+        for ocr in clickableOCR {
             if let overlapIdx = findOverlappingIndex(for: ocr, in: accepted) {
                 let existing = accepted[overlapIdx]
                 if existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !ocr.title.isEmpty {
@@ -135,16 +139,21 @@ public final class ElementFusionEngine: Sendable {
             accepted.append(ocr)
         }
 
-        // 5. Fuse Channel C (Vision Icon candidates): only keep candidates not already covered by AX or OCR
+        // 5. Fuse Channel C (Vision icons/rectangles): keep only targets not already covered by AX or ANY OCR text line
         for icon in cleanIcons {
             if findOverlappingIndex(for: icon, in: accepted) != nil {
                 continue
             }
+            // Don't drop a rectangle/icon badge onto a non-clickable prose paragraph line either
+            let hitsProseLine = repairedOCR.contains { line in
+                line.role == .textBlock && (icon.frame.iou(with: line.frame) > 0.15 || icon.frame.containmentRatio(inside: line.frame) > 0.5)
+            }
+            if hitsProseLine { continue }
             accepted.append(icon)
         }
 
-        // 6. Final spatial proximity pass: prevent badges from stacking invisibly on top of each other (< 10pt center distance)
-        let deduped = suppressTightCenterCollisions(accepted, minCenterDistance: 10.0)
+        // 6. Final spatial proximity pass: ensure no two badges visually stack on top of each other (< 16pt center distance)
+        let deduped = suppressTightCenterCollisions(accepted, minCenterDistance: 16.0)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
 
         return FusedPerceptionSnapshot(
@@ -152,20 +161,143 @@ public final class ElementFusionEngine: Sendable {
             interactiveElements: deduped,
             scrollableAreas: scrollAreas,
             sliders: sliders,
-            ocrElements: allCleanOCR,
+            ocrElements: repairedOCR,
             menuItems: menuItems,
             axCount: cleanAX.count,
-            ocrCount: allCleanOCR.count,
+            ocrCount: repairedOCR.count,
             visionIconCount: cleanIcons.count,
             fusionLatencyMs: elapsedMs
         )
+    }
+
+    // MARK: - Smart OCR Fragment Repair & Prose Filtering
+
+    /// Repairs horizontally split OCR words on the same row:
+    /// - Globally merges fragments that are practically touching (`gap <= 14pt`, e.g. split Chinese tab `"应用快速" + "切换"`,
+    ///   or a terminal sentence broken into 4 adjacent chunks!).
+    /// - Inside narrow left/right sidebars (`<= 240pt` from window edge), merges same-row fragments up to `gap <= 52pt`
+    ///   so `"termbridge"` + `"· 收藏夹"` becomes ONE crisp clickable sidebar item!
+    public func mergeAdjacentOCRFragments(_ elements: [UIElement], windowFrame: ScreenRect) -> [UIElement] {
+        guard elements.count > 1 else { return elements }
+
+        // Deduplicate near-identical OCR hits from overlapping ROI edges first
+        var unique: [UIElement] = []
+        for el in elements.sorted(by: { $0.confidence > $1.confidence }) {
+            if unique.contains(where: { $0.frame.iou(with: el.frame) > 0.45 }) {
+                continue
+            }
+            unique.append(el)
+        }
+
+        // Group into horizontal bands (same Y row within 9pt) sorted top-to-bottom, left-to-right
+        let sorted = unique.sorted { lhs, rhs in
+            if abs(lhs.frame.center.y - rhs.frame.center.y) > 9.0 {
+                return lhs.frame.center.y < rhs.frame.center.y
+            }
+            return lhs.frame.minX < rhs.frame.minX
+        }
+
+        var merged: [UIElement] = []
+        for item in sorted {
+            if let lastIdx = merged.lastIndex(where: { prev in
+                let sameRow = abs(prev.frame.center.y - item.frame.center.y) <= max(8.5, min(prev.frame.height, item.frame.height) * 0.65)
+                guard sameRow else { return false }
+
+                let gap = item.frame.minX - prev.frame.maxX
+                guard gap >= -12.0 else { return false }
+
+                let combinedWidth = max(prev.frame.maxX, item.frame.maxX) - min(prev.frame.minX, item.frame.minX)
+                let inTopTabBar = !windowFrame.isEmpty && (item.frame.center.y - windowFrame.minY) <= 64.0
+                let inLeftSidebar = !windowFrame.isEmpty
+                    && !inTopTabBar
+                    && prev.frame.minX < windowFrame.minX + 235.0
+                    && item.frame.maxX < windowFrame.minX + 260.0
+                let inRightSidebar = !windowFrame.isEmpty
+                    && !inTopTabBar
+                    && prev.frame.minX > windowFrame.maxX - 245.0
+
+                if inLeftSidebar || inRightSidebar {
+                    // Merge sidebar row items (e.g. "termbridge" + "收藏夹") into ONE row
+                    return gap <= 52.0 && combinedWidth <= 245.0
+                }
+                if inTopTabBar {
+                    // Only merge fragments of the SAME tab title (gap <= 10pt), keep distinct tabs (>= 18pt apart) separate!
+                    return gap <= 10.0 && combinedWidth <= 220.0
+                }
+                // Main content body: merge touching words/phrases on the same line so prose sentences coalesce cleanly
+                return gap <= 16.0
+            }) {
+                let prev = merged[lastIdx]
+                let minX = min(prev.frame.minX, item.frame.minX)
+                let minY = min(prev.frame.minY, item.frame.minY)
+                let maxX = max(prev.frame.maxX, item.frame.maxX)
+                let maxY = max(prev.frame.maxY, item.frame.maxY)
+                let combinedFrame = ScreenRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+                let separator = (item.frame.minX - prev.frame.maxX) > 4.0 ? " " : ""
+                let combinedTitle = "\(prev.title)\(separator)\(item.title)".trimmingCharacters(in: .whitespaces)
+                let newRole: UIElementRole = (combinedTitle.count > 26 || combinedFrame.width > 300) ? .textBlock : prev.role
+
+                merged[lastIdx] = UIElement(
+                    id: prev.id,
+                    channel: .ocr,
+                    role: newRole,
+                    frame: combinedFrame,
+                    title: combinedTitle,
+                    confidence: max(prev.confidence, item.confidence)
+                )
+            } else {
+                merged.append(item)
+            }
+        }
+        return merged
+    }
+
+    /// Distinguishes clickable UI labels (tabs, sidebar rows, toolbar/footer controls, compact buttons)
+    /// from non-clickable prose/terminal output lines in the middle of the window.
+    private func isLikelyClickableOCR(_ element: UIElement, allOCR: [UIElement], windowFrame: ScreenRect) -> Bool {
+        let title = element.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return false }
+
+        // Drop single stray punctuation/bullet noise
+        if title.count == 1 && !title.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0.value >= 0x4E00 }) {
+            return false
+        }
+
+        let inTopBar = !windowFrame.isEmpty && (element.frame.center.y - windowFrame.minY) <= 64.0
+        let inBottomBar = !windowFrame.isEmpty && (windowFrame.maxY - element.frame.center.y) <= 56.0
+        let inLeftSidebar = !windowFrame.isEmpty && !inTopBar && (element.frame.center.x - windowFrame.minX) <= 235.0
+        let inRightSidebar = !windowFrame.isEmpty && !inTopBar && (windowFrame.maxX - element.frame.center.x) <= 235.0
+
+        // Top tab bar, sidebars, and bottom bars are prime clickable chrome!
+        if inTopBar || inLeftSidebar || inRightSidebar || inBottomBar {
+            // Skip window title text on the very top 28pt titlebar row (not clickable)
+            if inTopBar && (element.frame.center.y - windowFrame.minY) <= 28.0 && element.frame.width > 180 {
+                return false
+            }
+            return title.count <= 32 && element.frame.width <= 280
+        }
+
+        // Inside the center workspace: reject long sentences & dense multi-line terminal/article prose paragraphs!
+        guard element.role != .textBlock else { return false }
+        guard title.count <= 20, element.frame.width <= 220 else { return false }
+
+        // If this short text sits directly inside a dense vertical stack of long prose lines (terminal stdout / article),
+        // treat it as non-clickable body text rather than a standalone button!
+        let nearbyProseLines = allOCR.filter { other in
+            guard other.id != element.id else { return false }
+            let verticalDist = abs(other.frame.center.y - element.frame.center.y)
+            let isProse = other.frame.width > 280 || other.title.count > 26
+            let horizontalOverlap = max(0, min(other.frame.maxX, element.frame.maxX) - max(other.frame.minX, element.frame.minX)) > 0
+                || abs(other.frame.minX - element.frame.minX) < 120
+            return isProse && verticalDist <= 64.0 && horizontalOverlap
+        }
+        return nearbyProseLines.count < 2
     }
 
     private func sanitize(_ element: UIElement, bounds: ScreenRect, allowLarge: Bool) -> UIElement? {
         let clamped = bounds.isEmpty ? element.frame : element.frame.clamped(to: bounds)
         guard clamped.width >= minElementSize, clamped.height >= minElementSize else { return nil }
         if !allowLarge && !bounds.isEmpty {
-            // Skip massive background canvases/panes that cover > 45% of screen area
             if clamped.area > bounds.area * 0.45 && element.role != .textField {
                 return nil
             }
@@ -197,14 +329,12 @@ public final class ElementFusionEngine: Sendable {
             if candidate.frame.iou(with: existing.frame) >= iouThreshold {
                 return idx
             }
-            // If candidate is largely contained inside a reasonably compact accepted control, treat as same control
             let containment = candidate.frame.containmentRatio(inside: existing.frame)
-            if containment >= 0.72 && existing.frame.width <= 360 && existing.frame.height <= 96 {
+            if containment >= 0.70 && existing.frame.width <= 340 && existing.frame.height <= 96 {
                 return idx
             }
-            // Or if an accepted small icon/label sits inside a larger vision box
             let reverseContainment = existing.frame.containmentRatio(inside: candidate.frame)
-            if reverseContainment >= 0.75 && candidate.frame.width <= 240 && candidate.frame.height <= 80 {
+            if reverseContainment >= 0.72 && candidate.frame.width <= 240 && candidate.frame.height <= 80 {
                 return idx
             }
         }
@@ -225,7 +355,6 @@ public final class ElementFusionEngine: Sendable {
             let center = item.frame.center
             let collides = result.contains { existing in
                 existing.frame.center.distance(to: center) < minCenterDistance
-                    && existing.frame.iou(with: item.frame) > 0.20
             }
             if !collides {
                 result.append(item)
