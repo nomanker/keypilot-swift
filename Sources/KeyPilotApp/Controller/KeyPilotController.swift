@@ -104,6 +104,7 @@ final class KeyPilotController: ObservableObject {
 
     func start() {
         permissionManager.startMonitoring()
+        overlayController.prewarm()
         tapInstalled = interceptor.start()
         if settingsStore.settings.enableBackgroundPrewarm {
             perceptionCoordinator.startBackgroundPrewarm()
@@ -225,6 +226,9 @@ final class KeyPilotController: ObservableObject {
         interceptor.onTriggerModifierDown = { [weak self] nowMs in
             Task { @MainActor in
                 guard let self else { return }
+                if !self.quasimode.isActive {
+                    self.perceptionCoordinator.hintUpcomingActivation()
+                }
                 self.handleTransition(self.quasimode.triggerModifierDown(nowMs: nowMs))
             }
         }
@@ -313,8 +317,8 @@ final class KeyPilotController: ObservableObject {
         let snapshot = perceptionCoordinator.acquireImmediateSnapshot { [weak self] enriched in
             Task { @MainActor in
                 guard let self, self.quasimode.isActive else { return }
-                // Only merge if still on the same application
-                if enriched.context.bundleId == self.activeSnapshot?.context.bundleId {
+                // Avoid shifting badges mid-typing; merge smoothly when prefix is empty
+                if enriched.context.bundleId == self.activeSnapshot?.context.bundleId && self.typedPrefix.isEmpty {
                     self.applySnapshot(enriched)
                     self.renderOverlay()
                 }
@@ -588,6 +592,32 @@ final class KeyPilotController: ObservableObject {
         typedPrefix = ""
         updateSearchMatches()
         renderOverlay()
+
+        // Lazily populate menu bar commands if cache was cold so `\` and `/` always include deep menus
+        if let snap = activeSnapshot, snap.menuItems.isEmpty {
+            perceptionCoordinator.loadMenusAsync(for: snap.context.pid) { [weak self] menus in
+                Task { @MainActor in
+                    guard let self, !menus.isEmpty, let cur = self.activeSnapshot, cur.context.pid == snap.context.pid else { return }
+                    self.activeSnapshot = FusedPerceptionSnapshot(
+                        context: cur.context,
+                        interactiveElements: cur.interactiveElements,
+                        scrollableAreas: cur.scrollableAreas,
+                        sliders: cur.sliders,
+                        ocrElements: cur.ocrElements,
+                        menuItems: menus,
+                        axCount: cur.axCount,
+                        ocrCount: cur.ocrCount,
+                        visionIconCount: cur.visionIconCount,
+                        fusionLatencyMs: cur.fusionLatencyMs,
+                        capturedAt: cur.capturedAt
+                    )
+                    if self.currentMode == .search || self.currentMode == .menuCommand {
+                        self.updateSearchMatches()
+                        self.renderOverlay()
+                    }
+                }
+            }
+        }
     }
 
     private func handleSearchModeKey(_ event: InterceptedKeyEvent) {
@@ -857,6 +887,20 @@ final class KeyPilotController: ObservableObject {
             : (activeSnapshot?.interactiveElements ?? [])
         textBlocks = textGrouping.buildBlocks(from: source, alphabet: settingsStore.settings.hintAlphabet)
         renderOverlay()
+
+        // On-demand full-window OCR so `.` Text Copy Mode can copy center terminal/article paragraphs too!
+        if let ctx = activeSnapshot?.context {
+            perceptionCoordinator.scanFullTextBlocksAsync(for: ctx) { [weak self] fullOCR in
+                Task { @MainActor in
+                    guard let self, self.currentMode == .textCopy, !fullOCR.isEmpty else { return }
+                    self.textBlocks = self.textGrouping.buildBlocks(
+                        from: fullOCR,
+                        alphabet: self.settingsStore.settings.hintAlphabet
+                    )
+                    self.renderOverlay()
+                }
+            }
+        }
     }
 
     private func handleTextCopyModeKey(_ event: InterceptedKeyEvent) {

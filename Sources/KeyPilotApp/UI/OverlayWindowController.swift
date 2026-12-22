@@ -8,6 +8,11 @@ final class OverlayWindowController {
     private var panel: NSPanel?
     private let canvasView = OverlayCanvasView()
 
+    /// Pre-creates the transparent NSPanel at app startup so the very first activation has zero window-creation lag.
+    func prewarm() {
+        _ = ensurePanel()
+    }
+
     func update(state: OverlayRenderState) {
         guard state.isVisible else {
             hide()
@@ -22,6 +27,7 @@ final class OverlayWindowController {
         }
 
         canvasView.renderState = state
+        canvasView.displayIfNeeded()
         if !targetPanel.isVisible {
             targetPanel.orderFrontRegardless()
         }
