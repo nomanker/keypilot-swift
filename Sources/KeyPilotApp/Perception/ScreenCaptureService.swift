@@ -68,6 +68,46 @@ final class ScreenCaptureService: @unchecked Sendable {
         }
     }
 
+    /// Captures the ENTIRE active display (excluding KeyPilot's own overlay windows) so the Full-Screen Grid
+    /// can extract and verify 12×12 local visual patches anywhere — inside windows, Dock, menu bar, or desktop.
+    func captureFullDisplay(for context: AppContext) async -> CapturedScreenFrame? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let ownPid = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPid }
+
+            let targetDisplay = content.displays.first(where: {
+                ScreenRect($0.frame).contains(context.windowFrame.center)
+            }) ?? content.displays.first(where: {
+                ScreenRect($0.frame).iou(with: context.screenFrame) > 0.3
+            }) ?? content.displays.first
+
+            guard let display = targetDisplay else { return nil }
+            let displayRect = ScreenRect(display.frame)
+
+            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+            let config = SCStreamConfiguration()
+            config.sourceRect = CGRect(origin: .zero, size: display.frame.size)
+            config.scalesToFit = true
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.ignoreShadowsDisplay = true
+
+            let maxDim = 1920.0
+            let scale = min(1.0, maxDim / max(1.0, max(displayRect.width, displayRect.height)))
+            config.width = max(64, Int((displayRect.width * scale).rounded()))
+            config.height = max(64, Int((displayRect.height * scale).rounded()))
+
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let hash = computePerceptualHash(image)
+            return CapturedScreenFrame(image: image, quartzFrame: displayRect, perceptualHash: hash)
+        } catch {
+            return nil
+        }
+    }
+
     /// Computes a fast 8×8 average-luminance dHash so the background pre-warmer skips unchanged frames.
     private func computePerceptualHash(_ image: CGImage) -> UInt64 {
         let w = 9

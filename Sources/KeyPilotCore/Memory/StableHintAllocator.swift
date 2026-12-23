@@ -27,7 +27,8 @@ public final class StableHintAllocator: Sendable {
         context: AppContext,
         memoryStore: MuscleMemoryStore,
         alphabet rawAlphabet: String = StableHintAllocator.defaultAlphabet,
-        maxHints: Int = 96
+        maxHints: Int = 96,
+        singleKeyOnly: Bool = false
     ) -> [AssignedHint] {
         guard !elements.isEmpty else { return [] }
 
@@ -98,6 +99,11 @@ public final class StableHintAllocator: Sendable {
                     priorHitCount: candidate.binding.hitCount
                 )
             )
+        }
+
+        // In pure single-key organic growth mode, only emit matched muscle-memory bindings (skip unseen elements)
+        if singleKeyOnly {
+            return lockedResults
         }
 
         // Phase 2: Select & deterministically sort remaining unseen elements up to maxHints.

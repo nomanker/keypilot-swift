@@ -24,12 +24,13 @@ public final class TextBlockGrouping: Sendable {
 
     public func buildBlocks(
         from ocrElements: [UIElement],
-        alphabet: String = StableHintAllocator.defaultAlphabet
+        alphabet: String = StableHintAllocator.defaultAlphabet,
+        lineByLine: Bool = false
     ) -> [SelectableTextBlock] {
         let nonEmpty = ocrElements
             .filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted { lhs, rhs in
-                if abs(lhs.frame.minY - rhs.frame.minY) > 12 {
+                if abs(lhs.frame.minY - rhs.frame.minY) > 10 {
                     return lhs.frame.minY < rhs.frame.minY
                 }
                 return lhs.frame.minX < rhs.frame.minX
@@ -38,11 +39,27 @@ public final class TextBlockGrouping: Sendable {
         guard !nonEmpty.isEmpty else { return [] }
 
         var groups: [[UIElement]] = []
-        for elem in nonEmpty {
-            if let idx = groups.lastIndex(where: { canMerge(elem, into: $0) }) {
-                groups[idx].append(elem)
-            } else {
-                groups.append([elem])
+        if lineByLine {
+            // Merge only horizontally touching fragments on the exact same Y line; keep each visual line separate!
+            for elem in nonEmpty {
+                if let idx = groups.lastIndex(where: { group in
+                    guard let last = group.last else { return false }
+                    let sameLine = abs(last.frame.center.y - elem.frame.center.y) <= max(8.0, last.frame.height * 0.6)
+                    let gap = elem.frame.minX - last.frame.maxX
+                    return sameLine && gap >= -10 && gap <= 28
+                }) {
+                    groups[idx].append(elem)
+                } else {
+                    groups.append([elem])
+                }
+            }
+        } else {
+            for elem in nonEmpty {
+                if let idx = groups.lastIndex(where: { canMerge(elem, into: $0) }) {
+                    groups[idx].append(elem)
+                } else {
+                    groups.append([elem])
+                }
             }
         }
 
@@ -60,7 +77,9 @@ public final class TextBlockGrouping: Sendable {
             let minY = lines.map(\.frame.minY).min() ?? 0
             let maxX = lines.map(\.frame.maxX).max() ?? 0
             let maxY = lines.map(\.frame.maxY).max() ?? 0
-            let joined = lines.map(\.title).joined(separator: "\n")
+            let joined = lineByLine
+                ? lines.map(\.title).joined(separator: " ")
+                : lines.map(\.title).joined(separator: "\n")
             return SelectableTextBlock(
                 id: "textblock-\(idx)",
                 code: code,

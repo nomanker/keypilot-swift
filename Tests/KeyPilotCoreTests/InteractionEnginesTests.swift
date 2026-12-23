@@ -80,13 +80,24 @@ struct InteractionEnginesTests {
         #expect(rect.minY > 800)
     }
 
-    @Test("v0.1.0 settings migrate default hold mode to tap mode seamlessly")
+    @Test("v0.1.0 settings migrate default hold mode to tap mode and v3 organic single-key mode")
     func settingsMigrationFromV1() throws {
         let legacyJSON = #"{"triggerMode":"rightCommandHoldAndOptionSpace","holdActivationDelayMs":115}"#
         let decoded = try JSONDecoder().decode(KeyPilotSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.schemaVersion == KeyPilotSettings.currentSchemaVersion)
         #expect(decoded.triggerMode == .rightCommandTapAndOptionSpace)
         #expect(decoded.hudStyle == .compactAutoAvoid)
+        #expect(decoded.discoveryMode == .organicGridOnly)
+        #expect(decoded.autoLearnRepeatedMouseClicks == false)
+    }
+
+    @Test("v2 settings migrate cleanly to v3 organicGridOnly with passive mouse learning off")
+    func settingsMigrationFromV2() throws {
+        let v2JSON = #"{"schemaVersion":2,"triggerMode":"rightCommandTapAndOptionSpace","autoLearnRepeatedMouseClicks":true}"#
+        let decoded = try JSONDecoder().decode(KeyPilotSettings.self, from: Data(v2JSON.utf8))
+        #expect(decoded.schemaVersion == 3)
+        #expect(decoded.discoveryMode == .organicGridOnly)
+        #expect(decoded.autoLearnRepeatedMouseClicks == false)
     }
 
     @Test("Spatial 3x3 grid recursive zoom, nudge, and undo")

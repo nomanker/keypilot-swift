@@ -39,6 +39,7 @@ final class OverlayCanvasView: NSView {
             drawHints(ctx: ctx, state: state, dimmed: true)
             drawSearchPalette(ctx: ctx, state: state)
         case .grid:
+            drawHints(ctx: ctx, state: state, dimmed: true)
             drawSpatialGrid(ctx: ctx, state: state)
             drawModeHUD(ctx: ctx, state: state)
         case .textCopy:
@@ -213,6 +214,28 @@ final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + 12))
         ctx.strokePath()
         ctx.restoreGState()
+
+        // Glowing cyan anchor dot & dashed preview line when selecting text range (`V` -> move -> `V`)
+        if let startQuartz = state.gridSelectStartPoint {
+            let startLocal = ScreenCoordinateConverter.quartzPointToLocalView(startQuartz, inOverlayQuartzFrame: overlayFrame)
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.22, green: 0.84, blue: 1.0, alpha: 0.78).cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.move(to: startLocal)
+            ctx.addLine(to: pt)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            let dot = CGRect(x: startLocal.x - 7, y: startLocal.y - 7, width: 14, height: 14)
+            ctx.setFillColor(NSColor(calibratedRed: 0.20, green: 0.84, blue: 1.0, alpha: 0.92).cgColor)
+            ctx.fillEllipse(in: dot)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in: dot)
+            ctx.restoreGState()
+        }
     }
 
     // MARK: - Pick & Drop Visual Tether
@@ -294,6 +317,37 @@ final class OverlayCanvasView: NSView {
         ctx.setLineWidth(3.0)
         ctx.strokePath()
         ctx.restoreGState()
+
+        // Crisp compact label in top-right corner of the active scroll zone
+        let name = area.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "滚动区" : area.title
+        let label = "↕ \(name) (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount))) · ↑↓/JK · Space 翻页 · Tab 切区"
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        let attr: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor(calibratedRed: 0.82, green: 0.96, blue: 1.0, alpha: 1.0)
+        ]
+        let sz = (label as NSString).size(withAttributes: attr)
+        let pillW = min(local.width - 16, sz.width + 18)
+        let pillRect = CGRect(
+            x: max(local.minX + 8, local.maxX - pillW - 10),
+            y: max(local.minY + 8, local.maxY - 32),
+            width: pillW,
+            height: 22
+        )
+        ctx.saveGState()
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        ctx.addPath(pillPath)
+        ctx.setFillColor(NSColor(calibratedRed: 0.04, green: 0.14, blue: 0.20, alpha: 0.88).cgColor)
+        ctx.fillPath()
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.20, green: 0.82, blue: 0.96, alpha: 0.72).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+        (label as NSString).draw(
+            at: CGPoint(x: pillRect.minX + 9, y: pillRect.minY + (pillRect.height - sz.height) * 0.5),
+            withAttributes: attr
+        )
     }
 
     // MARK: - Slider Precision HUD
@@ -467,14 +521,24 @@ final class OverlayCanvasView: NSView {
                 label += " · ●\(state.recordedStepCount)步"
             }
             switch state.mode {
+            case .hint:
+                if state.discoveryMode == .organicGridOnly {
+                    label = "⌘ 单键(\(state.hints.count)) · Space全屏网格 · ?"
+                } else {
+                    label += " · ?"
+                }
             case .grid:
-                label += " · QWE/ASD/ZXC · Space记住"
+                label = "⌘ 全屏网格 · QWE/ASD/ZXC · Space记住 · ⇧Space临时 · V划选"
             case .pickDrop:
                 label += " · 选起终点"
             case .textCopy:
-                label += " · 敲标号复制"
+                if state.isScanningFullText {
+                    label = "⌘ 复制 · 识别正文中…"
+                } else {
+                    label = "⌘ \(state.textCopyLineByLine ? "逐行复制" : "段落复制") · Tab切换 · ⇧区间"
+                }
             case .scroll:
-                label += " · JKHL (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
+                label += " · JKHL · Space翻页 (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
             case .slider:
                 let pct = Int(((state.activeSlider?.normalizedValue ?? 0) * 100).rounded())
                 label += " · \(pct)%"
@@ -530,15 +594,19 @@ final class OverlayCanvasView: NSView {
         let modeHint: String
         switch state.mode {
         case .hint:
-            modeHint = "金标=肌肉记忆  /搜屏  ;网格  ,抓放  .复制  [窗口  ]滚动  =滑块  \\菜单  ?帮助"
+            modeHint = state.discoveryMode == .organicGridOnly
+                ? "金标=单键热区  Space/;全屏网格生长  ↑↓←→滚动  .复制  [窗口  \\菜单  ?帮助"
+                : "金标=肌肉记忆  /搜屏  ;网格  ,抓放  .复制  [窗口  ]滚动  =滑块  \\菜单  ?帮助"
         case .grid:
-            modeHint = "QWE/ASD/ZXC 缩放  HJKL 微调  F 全屏  Space 点击  ⌫ 返回上级"
+            modeHint = "QWE/ASD/ZXC 缩放  HJKL 微调  V 划选复制  F 全屏联合  Tab 切屏  Space 记住  ⇧Space 临时"
         case .pickDrop:
             modeHint = "第一步敲起点标号 → 第二步敲终点标号自动拖拽"
         case .textCopy:
-            modeHint = "敲标号复制整块  Shift+标号 选范围起点再选终点"
+            modeHint = state.isScanningFullText
+                ? "⏳ 正在识别全屏文字…"
+                : "Tab 切换段落/逐行  敲标号复制  Shift+标号 选范围起点再选终点"
         case .scroll:
-            modeHint = "J/K/H/L 平滑滚动  D/U 翻页  Tab 切换滚动区 (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
+            modeHint = "↑↓←→/JKHL 平滑滚动  Space/⇧Space 半页翻屏  D/U 大幅翻页  Tab 切换滚动区 (\(state.scrollAreaIndex + 1)/\(max(1, state.scrollAreaCount)))"
         case .slider:
             let pct = Int(((state.activeSlider?.normalizedValue ?? 0) * 100).rounded())
             modeHint = "滑块 \(pct)% · H/L ±5% · Shift±1% · 0-9 直跳 · Tab 切滑块"
@@ -598,12 +666,12 @@ final class OverlayCanvasView: NSView {
 
         let lines = [
             "⌘ KeyPilot 快捷键速查（按 ? 或 Esc 关闭）",
-            "字母标号   点击并记住（金色★=肌肉记忆 · Shift右键 · ⌥双击）",
-            "/ 或打字   全屏搜屏（支持中文与拼音首字母，如 fs→发送）",
-            "; 网格     QWE/ASD/ZXC 缩放 + HJKL 微调 + Space 点击",
-            ", 抓放     先后敲起点/终点标号，自动平滑拖拽",
-            ". 复制     敲标号复制整段，Shift+起点→终点复制区间",
-            "] 滚动     JKHL 平滑滚动 · Tab 切容器   |   = 滑块微调",
+            "Space / ;  全屏网格生长单键（QWE/ASD/ZXC · Space记住 · ⇧Space临时）",
+            "单个按键   点击已生长热区（金标 · 窗口内按窗口锚定 · 窗口外全屏通用）",
+            "网格内 V   定起点 → 移到终点再按 V 原生拖选并 ⌘C 复制",
+            ". 复制     段落/逐行复制（Tab切换 · Shift+起点→终点复制区间）",
+            "↑↓←→ / ]  平滑滚动（Space/⇧Space 翻页 · Tab 切主区/侧栏）",
+            ", 抓放     先后敲起点/终点标号拖拽   |   = 滑块微调",
             "[ 窗口     H/L/K/J 半屏 · M 铺满 · D/A 跨屏   |   \\ 菜单与宏"
         ]
         for (idx, line) in lines.enumerated() {

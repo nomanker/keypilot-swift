@@ -16,15 +16,19 @@ struct OverlayRenderState {
     var searchMatches: [SearchMatch] = []
     var selectedSearchIndex: Int = 0
     var gridState: SpatialGridState?
+    var gridSelectStartPoint: ScreenPoint?
     var pickDropPhase: PickDropStateMachine.Phase = .idle
     var textBlocks: [SelectableTextBlock] = []
     var textCopyStartBlock: SelectableTextBlock?
+    var textCopyLineByLine: Bool = false
+    var isScanningFullText: Bool = false
     var activeScrollArea: UIElement?
     var scrollAreaIndex: Int = 0
     var scrollAreaCount: Int = 0
     var activeSlider: SliderControlState?
     var toastMessage: String?
     var highlightMuscleMemory: Bool = true
+    var discoveryMode: HintDiscoveryMode = .organicGridOnly
     var hudStyle: HUDStyle = .compactAutoAvoid
     var showHelpOverlay: Bool = false
     var isFrozenForDebug: Bool = false
@@ -74,9 +78,14 @@ final class KeyPilotController: ObservableObject {
     private var searchMatches: [SearchMatch] = []
     private var selectedSearchIndex: Int = 0
     private var gridState: SpatialGridState?
+    private var gridDisplayIndex: Int = 0
+    private var gridSelectStartPoint: ScreenPoint?
     private var pickDrop = PickDropStateMachine()
     private var textBlocks: [SelectableTextBlock] = []
+    private var rawFullTextOCR: [UIElement] = []
     private var textCopyStartBlock: SelectableTextBlock?
+    private var textCopyLineByLine: Bool = false
+    private var isScanningFullText: Bool = false
     private var scrollAreaIndex: Int = 0
     private var sliderState: SliderControlState?
     private var showHelpOverlay: Bool = false
@@ -368,6 +377,27 @@ final class KeyPilotController: ObservableObject {
         resetPerSessionState()
         currentMode = initialMode
 
+        if settingsStore.settings.discoveryMode == .organicGridOnly {
+            let snapshot = perceptionCoordinator.acquireOrganicSnapshot()
+            lastLatencyMs = perceptionCoordinator.lastLookupLatencyMs
+            applySnapshot(snapshot)
+
+            // If no single-key shortcuts are visible on this screen yet, open directly into the Full-Screen Grid!
+            if currentMode == .hint && allHints.isEmpty {
+                enterGridMode()
+            } else {
+                renderOverlay()
+            }
+
+            // Refresh full-display image silently so newly saved hotspots have fresh 12×12 visual patches
+            if settingsStore.settings.enableHybridVision {
+                Task.detached(priority: .utility) { [weak self] in
+                    await self?.perceptionCoordinator.prewarmIfChanged(force: true)
+                }
+            }
+            return
+        }
+
         let snapshot = perceptionCoordinator.acquireImmediateSnapshot { [weak self] enriched in
             Task { @MainActor in
                 guard let self, self.quasimode.isActive else { return }
@@ -401,9 +431,13 @@ final class KeyPilotController: ObservableObject {
         searchMatches = []
         selectedSearchIndex = 0
         gridState = nil
+        gridSelectStartPoint = nil
         pickDrop.cancel()
         textBlocks = []
+        rawFullTextOCR = []
         textCopyStartBlock = nil
+        textCopyLineByLine = false
+        isScanningFullText = false
         scrollAreaIndex = 0
         sliderState = nil
         showHelpOverlay = false
@@ -413,26 +447,28 @@ final class KeyPilotController: ObservableObject {
     private func applySnapshot(_ snapshot: FusedPerceptionSnapshot) {
         activeSnapshot = snapshot
 
-        // ★ Inject visually-verified Spatial Hotspots (from Grid & passive Mouse learning) ★
-        // Each hotspot is verified against the live window image via 12×12 NCC (<0.3ms each) so
-        // it ONLY shows when the exact icon/button is actually present on the current screen!
-        let liveFrame = perceptionCoordinator.latestCapturedFrame(for: snapshot.context)
+        let isOrganic = (settingsStore.settings.discoveryMode == .organicGridOnly)
+        let liveDisplay = perceptionCoordinator.latestDisplayFrame(for: snapshot.context)
+        let existingForDedup = isOrganic ? [] : snapshot.interactiveElements
         let verifiedHotspots = memoryStore.verifiedSpatialHotspotElements(
             for: snapshot.context,
-            liveImage: liveFrame?.image,
-            windowQuartzFrame: liveFrame?.quartzFrame ?? snapshot.context.windowFrame,
-            existingElements: snapshot.interactiveElements
+            liveImage: liveDisplay?.image,
+            windowQuartzFrame: liveDisplay?.quartzFrame ?? snapshot.context.screenFrame,
+            existingElements: existingForDedup
         )
 
-        let combinedElements = verifiedHotspots + snapshot.interactiveElements
-        lastChannelSummary = "AX \(snapshot.axCount) · OCR \(snapshot.ocrCount) · 热区 \(verifiedHotspots.count)"
+        let combinedElements = isOrganic ? verifiedHotspots : (verifiedHotspots + snapshot.interactiveElements)
+        lastChannelSummary = isOrganic
+            ? "单键热区 \(verifiedHotspots.count)"
+            : "AX \(snapshot.axCount) · OCR \(snapshot.ocrCount) · 热区 \(verifiedHotspots.count)"
 
         let allocated = allocator.allocate(
             elements: combinedElements,
             context: snapshot.context,
             memoryStore: memoryStore,
             alphabet: settingsStore.settings.hintAlphabet,
-            maxHints: settingsStore.settings.maxVisibleHints
+            maxHints: settingsStore.settings.maxVisibleHints,
+            singleKeyOnly: isOrganic
         )
         allHints = allocated
         recomputeFilteredHints()
@@ -440,9 +476,13 @@ final class KeyPilotController: ObservableObject {
         if currentMode == .search || currentMode == .menuCommand {
             updateSearchMatches()
         } else if currentMode == .textCopy {
+            let source = !rawFullTextOCR.isEmpty
+                ? rawFullTextOCR
+                : (snapshot.ocrElements.isEmpty ? snapshot.interactiveElements : snapshot.ocrElements)
             textBlocks = textGrouping.buildBlocks(
-                from: snapshot.ocrElements.isEmpty ? snapshot.interactiveElements : snapshot.ocrElements,
-                alphabet: settingsStore.settings.hintAlphabet
+                from: source,
+                alphabet: settingsStore.settings.hintAlphabet,
+                lineByLine: textCopyLineByLine
             )
         }
     }
@@ -547,7 +587,11 @@ final class KeyPilotController: ObservableObject {
             default:
                 break
             }
-            if event.isDownArrow || event.isUpArrow {
+            if event.isSpace {
+                enterGridMode()
+                return
+            }
+            if event.isDownArrow || event.isUpArrow || event.isLeftArrow || event.isRightArrow {
                 enterScrollMode()
                 handleScrollModeKey(event)
                 return
@@ -563,7 +607,6 @@ final class KeyPilotController: ObservableObject {
             return
         }
 
-        // Handle Space or Return: click top filtered hint if narrowed down
         if event.isReturn && !filteredHints.isEmpty {
             let kind = clickActionFromModifiers(event)
             triggerHint(filteredHints[0], actionKind: kind)
@@ -586,8 +629,12 @@ final class KeyPilotController: ObservableObject {
             filteredHints = matches
             renderOverlay()
         case .noMatch:
-            // Seamless automatic fallback into Screen Text Search with everything the user typed!
-            enterSearchMode(initialQuery: (typedPrefix + ch).lowercased(), menuFocus: false)
+            if settingsStore.settings.discoveryMode == .organicGridOnly {
+                showToast("未绑定 [\(candidatePrefix)] · 按 Space / ; 打开全屏网格创建单键")
+            } else {
+                // Seamless automatic fallback into Screen Text Search with everything the user typed!
+                enterSearchMode(initialQuery: (typedPrefix + ch).lowercased(), menuFocus: false)
+            }
         }
     }
 
@@ -863,13 +910,21 @@ final class KeyPilotController: ObservableObject {
         }
     }
 
-    // MARK: - Spatial Grid Mode (100% Pixel Coverage Fallback)
+    // MARK: - Full-Screen Spatial Grid Mode (100% Display Coverage)
 
     private func enterGridMode() {
         currentMode = .grid
-        let bounds = activeSnapshot?.context.windowFrame.isEmpty == false
-            ? activeSnapshot!.context.windowFrame
-            : ScreenCoordinateConverter.unionDisplayQuartzFrame()
+        gridSelectStartPoint = nil
+        let allScreens = NSScreen.screens.map { ScreenCoordinateConverter.appKitToQuartz($0.frame) }
+        let activeScreen = activeSnapshot?.context.screenFrame
+        let bounds: ScreenRect
+        if let s = activeScreen, !s.isEmpty {
+            bounds = s
+            gridDisplayIndex = allScreens.firstIndex(where: { $0.iou(with: s) > 0.5 }) ?? 0
+        } else {
+            bounds = allScreens.first ?? ScreenCoordinateConverter.unionDisplayQuartzFrame()
+            gridDisplayIndex = 0
+        }
         gridState = SpatialGridState(bounds: bounds)
         renderOverlay()
     }
@@ -884,15 +939,50 @@ final class KeyPilotController: ObservableObject {
             return
         }
 
+        if event.isTab {
+            let allScreens = NSScreen.screens.map { ScreenCoordinateConverter.appKitToQuartz($0.frame) }
+            if allScreens.count > 1 {
+                gridDisplayIndex = (gridDisplayIndex + 1) % allScreens.count
+                gridState = SpatialGridState(bounds: allScreens[gridDisplayIndex])
+                renderOverlay()
+            }
+            return
+        }
+
+        let upper = event.characters.uppercased()
+
+        // Two-point native drag-select & copy (`V` -> move -> `V`)
+        if upper == "V" {
+            if let startPt = gridSelectStartPoint {
+                let endPt = grid.cursorPoint
+                gridSelectStartPoint = nil
+                let context = activeSnapshot?.context ?? perceptionCoordinator.windowManager.readFrontmostWindowContext()
+                toastTimer?.invalidate()
+                toastText = nil
+                handleTransition(quasimode.forceDismiss())
+                overlayController.hide()
+                let traj = PickDropStateMachine.buildTrajectory(from: startPt, to: endPt)
+                synthesizer.performDragSelectAndCopy(trajectory: traj, targetPid: context.pid) { [weak self] in
+                    Task { @MainActor in
+                        self?.showToast("📋 已划选并复制 (⌘C)", duration: 1.8)
+                    }
+                }
+            } else {
+                gridSelectStartPoint = grid.cursorPoint
+                renderOverlay()
+                showToast("已定选区起点 · 移到终点再按 V 拖选并复制", duration: 2.0)
+            }
+            return
+        }
+
         if event.isSpace || event.isReturn {
             let point = grid.cursorPoint
             let action: ClickActionKind = event.isOption ? .doubleClick : (event.isControl ? .rightClick : .leftClick)
-            // Space/Return auto-learns this Grid spot as a visual-verified single-key Spatial Hotspot!
-            // Hold Shift+Space/Return to click temporarily WITHOUT memorizing.
             let shouldLearnHotspot = settingsStore.settings.autoLearnGridHotspots && !event.isShift
             let context = activeSnapshot?.context ?? perceptionCoordinator.windowManager.readFrontmostWindowContext()
-            let cachedLive = perceptionCoordinator.latestCapturedFrame(for: context)
-            let immediatePatch = cachedLive.flatMap {
+            let isInsideActiveWindow = !context.windowFrame.isEmpty && context.windowFrame.contains(point)
+            let liveDisplay = perceptionCoordinator.latestDisplayFrame(for: context)
+            let immediatePatch = liveDisplay.flatMap {
                 VisualPatchSignature.extract(from: $0.image, windowQuartzFrame: $0.quartzFrame, at: point)
             }
 
@@ -902,32 +992,38 @@ final class KeyPilotController: ObservableObject {
             overlayController.hide()
 
             var learnedHotspotCode: String?
-            if shouldLearnHotspot, !context.windowFrame.isEmpty, context.windowFrame.contains(point) {
+            if shouldLearnHotspot {
                 let learned = memoryStore.recordSpatialHotspot(
                     at: point,
                     context: context,
                     visualPatch: immediatePatch,
-                    promoteToSingleKey: settingsStore.settings.promoteMuscleMemoryToSingleKey,
+                    isGlobalScreen: !isInsideActiveWindow,
+                    promoteToSingleKey: true,
+                    useFullSingleKeyPool: settingsStore.settings.discoveryMode == .organicGridOnly,
                     alphabet: settingsStore.settings.hintAlphabet
                 )
                 memoryBindingCount = memoryStore.totalCount
                 learnedHotspotCode = learned.binding.code
-                // If cached patch wasn't available yet, capture fresh patch silently before click finishes? Better: capture before click or update on next prewarm
             }
 
-            synthesizer.performClick(at: point, kind: action, targetPid: context.pid, preDelayMs: 28) { [weak self] in
+            synthesizer.performClick(
+                at: point,
+                kind: action,
+                targetPid: isInsideActiveWindow ? context.pid : 0,
+                preDelayMs: 28
+            ) { [weak self] in
                 Task { @MainActor in
                     guard let self else { return }
                     if let code = learnedHotspotCode {
-                        let patchTag = immediatePatch != nil ? "（含图像校验）" : ""
-                        self.showToast("★ 已记住网格热区\(patchTag) → 下次直接按 [\(code)]", duration: 2.2)
+                        let scopeTag = isInsideActiveWindow ? "窗口" : "全屏"
+                        let patchTag = immediatePatch != nil ? "·图像校验" : ""
+                        self.showToast("★ 已记住\(scopeTag)单键热区\(patchTag) → 下次直接按 [\(code)]", duration: 2.2)
                     }
                 }
             }
             return
         }
 
-        let upper = event.characters.uppercased()
         if grid.zoom(key: upper) {
             gridState = grid
             renderOverlay()
@@ -945,7 +1041,7 @@ final class KeyPilotController: ObservableObject {
         } else if upper == "J" || event.isDownArrow {
             grid.nudge(dx: 0, dy: step)
         } else if upper == "F" {
-            // Switch grid to full screen union (e.g. to reach menubar/dock outside active window)
+            // Switch grid to ALL monitors union
             grid = SpatialGridState(bounds: ScreenCoordinateConverter.unionDisplayQuartzFrame())
         }
         gridState = grid
@@ -1001,28 +1097,58 @@ final class KeyPilotController: ObservableObject {
         currentMode = .textCopy
         typedPrefix = ""
         textCopyStartBlock = nil
+        textCopyLineByLine = false
+        rawFullTextOCR = []
         let source = (activeSnapshot?.ocrElements.isEmpty == false)
             ? activeSnapshot!.ocrElements
             : (activeSnapshot?.interactiveElements ?? [])
-        textBlocks = textGrouping.buildBlocks(from: source, alphabet: settingsStore.settings.hintAlphabet)
+        textBlocks = textGrouping.buildBlocks(
+            from: source,
+            alphabet: settingsStore.settings.hintAlphabet,
+            lineByLine: textCopyLineByLine
+        )
+        isScanningFullText = true
         renderOverlay()
 
-        // On-demand full-window OCR so `.` Text Copy Mode can copy center terminal/article paragraphs too!
         if let ctx = activeSnapshot?.context {
             perceptionCoordinator.scanFullTextBlocksAsync(for: ctx) { [weak self] fullOCR in
                 Task { @MainActor in
-                    guard let self, self.currentMode == .textCopy, !fullOCR.isEmpty else { return }
-                    self.textBlocks = self.textGrouping.buildBlocks(
-                        from: fullOCR,
-                        alphabet: self.settingsStore.settings.hintAlphabet
-                    )
+                    guard let self else { return }
+                    self.isScanningFullText = false
+                    guard self.currentMode == .textCopy else { return }
+                    if !fullOCR.isEmpty {
+                        self.rawFullTextOCR = fullOCR
+                        self.textBlocks = self.textGrouping.buildBlocks(
+                            from: fullOCR,
+                            alphabet: self.settingsStore.settings.hintAlphabet,
+                            lineByLine: self.textCopyLineByLine
+                        )
+                    }
                     self.renderOverlay()
                 }
             }
+        } else {
+            isScanningFullText = false
+            renderOverlay()
         }
     }
 
     private func handleTextCopyModeKey(_ event: InterceptedKeyEvent) {
+        if event.isTab {
+            textCopyLineByLine.toggle()
+            typedPrefix = ""
+            textCopyStartBlock = nil
+            let source = !rawFullTextOCR.isEmpty
+                ? rawFullTextOCR
+                : (activeSnapshot?.ocrElements.isEmpty == false ? activeSnapshot!.ocrElements : (activeSnapshot?.interactiveElements ?? []))
+            textBlocks = textGrouping.buildBlocks(
+                from: source,
+                alphabet: settingsStore.settings.hintAlphabet,
+                lineByLine: textCopyLineByLine
+            )
+            renderOverlay()
+            return
+        }
         if event.isBackspace && !typedPrefix.isEmpty {
             typedPrefix.removeLast()
             renderOverlay()
@@ -1085,7 +1211,10 @@ final class KeyPilotController: ObservableObject {
         let upper = event.characters.uppercased()
 
         let step: Double = event.isShift ? 560.0 : 240.0
-        if upper == "J" || event.isDownArrow {
+        if event.isSpace {
+            let delta = event.isShift ? 520.0 : -520.0
+            synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: delta, speedMultiplier: speed)
+        } else if upper == "J" || event.isDownArrow {
             synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: -step, speedMultiplier: speed)
         } else if upper == "K" || event.isUpArrow {
             synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: step, speedMultiplier: speed)
@@ -1094,9 +1223,9 @@ final class KeyPilotController: ObservableObject {
         } else if upper == "L" || event.isRightArrow {
             synthesizer.performSmoothScroll(at: target.frame.center, dx: -step * 0.8, dy: 0, speedMultiplier: speed)
         } else if upper == "D" {
-            synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: -760.0, speedMultiplier: speed)
+            synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: -820.0, speedMultiplier: speed)
         } else if upper == "U" {
-            synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: 760.0, speedMultiplier: speed)
+            synthesizer.performSmoothScroll(at: target.frame.center, dx: 0, dy: 820.0, speedMultiplier: speed)
         }
     }
 
@@ -1248,15 +1377,19 @@ final class KeyPilotController: ObservableObject {
             searchMatches: searchMatches,
             selectedSearchIndex: selectedSearchIndex,
             gridState: toastOnly ? nil : gridState,
+            gridSelectStartPoint: toastOnly ? nil : gridSelectStartPoint,
             pickDropPhase: pickDrop.phase,
             textBlocks: toastOnly ? [] : textBlocks,
             textCopyStartBlock: textCopyStartBlock,
+            textCopyLineByLine: textCopyLineByLine,
+            isScanningFullText: isScanningFullText,
             activeScrollArea: toastOnly ? nil : activeScroll,
             scrollAreaIndex: scrollAreaIndex,
             scrollAreaCount: areas.count,
             activeSlider: toastOnly ? nil : sliderState,
             toastMessage: toastText,
             highlightMuscleMemory: settingsStore.settings.highlightMuscleMemoryBadges,
+            discoveryMode: settingsStore.settings.discoveryMode,
             hudStyle: settingsStore.settings.hudStyle,
             showHelpOverlay: showHelpOverlay,
             isFrozenForDebug: isFrozenForDebug,

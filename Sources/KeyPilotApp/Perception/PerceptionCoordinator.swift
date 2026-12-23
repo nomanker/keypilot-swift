@@ -14,6 +14,13 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var lastAccessedAt: Date
     }
 
+    private struct CachedDisplayEntry {
+        var image: CGImage
+        var quartzFrame: ScreenRect
+        var updatedAt: Date
+        var perceptualHash: UInt64
+    }
+
     let axScanner = AccessibilityScanner()
     let captureService = ScreenCaptureService()
     let ocrScanner = VisionOCRScanner()
@@ -24,6 +31,7 @@ final class PerceptionCoordinator: @unchecked Sendable {
 
     private let lock = NSLock()
     private var windowCache: [String: CachedWindowEntry] = [:]
+    private var displayCache: [String: CachedDisplayEntry] = [:]
     private var menuCacheByPid: [Int32: (items: [UIElement], updatedAt: Date)] = [:]
     private let maxCachedWindows = 16
     private var isPrewarming = false
@@ -100,9 +108,23 @@ final class PerceptionCoordinator: @unchecked Sendable {
         return windowCache[key]?.snapshot.interactiveElements ?? []
     }
 
-    /// Captures or reuses a window frame to extract a 12×12 `VisualPatchSignature` around `point`.
+    /// Returns the most recent cached FULL-DISPLAY image for pixel-exact 12×12 visual verification
+    /// both inside the active window AND across the Dock / menu bar / desktop.
+    /// Falls back to `latestCapturedFrame(for:)` if no full-display frame has been captured yet.
+    func latestDisplayFrame(for context: AppContext) -> (image: CGImage, quartzFrame: ScreenRect)? {
+        let dKey = displayCacheKey(for: context.screenFrame)
+        lock.lock()
+        let displayEntry = displayCache[dKey]
+        lock.unlock()
+        if let displayEntry {
+            return (displayEntry.image, displayEntry.quartzFrame)
+        }
+        return latestCapturedFrame(for: context)
+    }
+
+    /// Captures or reuses a window/display frame to extract a 12×12 `VisualPatchSignature` around `point`.
     func extractVisualPatch(at point: ScreenPoint, context: AppContext, preferFreshCapture: Bool = false) async -> VisualPatchSignature? {
-        if !preferFreshCapture, let cached = latestCapturedFrame(for: context) {
+        if !preferFreshCapture, let cached = latestDisplayFrame(for: context), cached.quartzFrame.contains(point) {
             if let patch = VisualPatchSignature.extract(
                 from: cached.image,
                 windowQuartzFrame: cached.quartzFrame,
@@ -111,22 +133,56 @@ final class PerceptionCoordinator: @unchecked Sendable {
                 return patch
             }
         }
-        guard let frame = await captureService.captureActiveWindow(for: context) else {
+        guard let frame = await captureService.captureFullDisplay(for: context) else {
             return nil
         }
-        let key = windowCacheKey(for: context)
-        lock.lock()
-        if var entry = windowCache[key] {
-            entry.lastCapturedImage = frame.image
-            entry.lastCapturedQuartzFrame = frame.quartzFrame
-            windowCache[key] = entry
-        }
-        lock.unlock()
+        storeDisplayFrame(frame, key: displayCacheKey(for: frame.quartzFrame))
         return VisualPatchSignature.extract(
             from: frame.image,
             windowQuartzFrame: frame.quartzFrame,
             at: point
         )
+    }
+
+    /// Ultra-fast (<2ms) snapshot used in Pure Single-Key Organic Grid mode.
+    /// Skips AX/OCR scanning entirely and derives virtual split-pane scroll zones from the cached display frame if present.
+    func acquireOrganicSnapshot() -> FusedPerceptionSnapshot {
+        let start = CFAbsoluteTimeGetCurrent()
+        let context = windowManager.readFrontmostWindowContext()
+        let (_, _, cachedMenus) = readLookupState(key: windowCacheKey(for: context), pid: context.pid)
+
+        var dividerQuartzX: Double?
+        if let display = latestDisplayFrame(for: context), !context.windowFrame.isEmpty {
+            let winFrame = context.windowFrame
+            let img = display.image
+            let dispRect = display.quartzFrame
+            if dispRect.width > 1 && dispRect.height > 1 {
+                let sx = Double(img.width) / dispRect.width
+                let sy = Double(img.height) / dispRect.height
+                let cropRect = CGRect(
+                    x: max(0, (winFrame.minX - dispRect.minX) * sx),
+                    y: max(0, (winFrame.minY - dispRect.minY) * sy),
+                    width: min(Double(img.width), winFrame.width * sx),
+                    height: min(Double(img.height), winFrame.height * sy)
+                ).intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
+                if cropRect.width >= 240, cropRect.height >= 160, let winCrop = img.cropping(to: cropRect) {
+                    if let px = ocrScanner.detectLeftSidebarDividerX(in: winCrop), winCrop.width > 0 {
+                        dividerQuartzX = winFrame.minX + (Double(px) / Double(winCrop.width)) * winFrame.width
+                    }
+                }
+            }
+        }
+
+        let snapshot = fusionEngine.fuse(
+            context: context,
+            axElements: [],
+            ocrElements: [],
+            visionIconElements: [],
+            menuItems: cachedMenus,
+            sidebarDividerX: dividerQuartzX
+        )
+        lastLookupLatencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        return snapshot
     }
 
     /// Called on Right-Command keyDown (before release!) to silently top-up cache if needed.
@@ -221,22 +277,33 @@ final class PerceptionCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Full-window OCR called ONLY on demand when user enters OCR Text-Block Copy (`.`) mode.
+    /// Full-window OCR called on demand when user enters OCR Text-Block Copy (`.`) mode.
+    /// Reuses cached display image cropped to the window (or cached window frame) before falling back to a fresh capture.
     func scanFullTextBlocksAsync(
         for context: AppContext,
         onReady: @escaping @Sendable ([UIElement]) -> Void
     ) {
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            guard let frame = await self.captureService.captureActiveWindow(for: context) else { return }
-            let fullOCR = self.ocrScanner.scanFullWindow(frame: frame)
+            let targetFrame: CapturedScreenFrame
+            if let cachedWin = self.latestCapturedFrame(for: context) {
+                targetFrame = CapturedScreenFrame(image: cachedWin.image, quartzFrame: cachedWin.quartzFrame, perceptualHash: 0)
+            } else if let fresh = await self.captureService.captureActiveWindow(for: context) {
+                targetFrame = fresh
+            } else if let display = self.latestDisplayFrame(for: context) {
+                targetFrame = CapturedScreenFrame(image: display.image, quartzFrame: display.quartzFrame, perceptualHash: 0)
+            } else {
+                return
+            }
+            let fullOCR = self.ocrScanner.scanFullWindow(frame: targetFrame)
             onReady(fullOCR)
         }
     }
 
-    /// Background pre-warmer: keeps active window perpetually fresh in RAM.
-    /// When window pixels haven't changed (`hamming <= 2`), refreshes `lastVerifiedAt` heartbeat
-    /// so the warm cache NEVER self-expires while you're reading or typing!
+    /// Background pre-warmer:
+    /// - In `.organicGridOnly` mode: captures ONLY the full display image for instant 12×12 visual patch verification
+    ///   (skips AX/OCR/VisionIcon completely — near-zero CPU & battery!).
+    /// - In `.hybridAutoScan` mode: keeps the active window perpetually warm in RAM.
     func prewarmIfChanged(force: Bool) async {
         guard let settings = beginPrewarmState() else { return }
         defer { endPrewarmState() }
@@ -244,18 +311,29 @@ final class PerceptionCoordinator: @unchecked Sendable {
         let context = windowManager.readFrontmostWindowContext()
         if context.bundleId == Bundle.main.bundleIdentifier { return }
 
+        if settings.discoveryMode == .organicGridOnly {
+            if settings.enableHybridVision {
+                if let displayFrame = await captureService.captureFullDisplay(for: context) {
+                    storeDisplayFrame(displayFrame, key: displayCacheKey(for: displayFrame.quartzFrame))
+                }
+            }
+            return
+        }
+
         let key = windowCacheKey(for: context)
         let existing = readCachedEntry(key: key)
         let menus = refreshMenusIfNeeded(pid: context.pid)
 
         var capturedFrame: CapturedScreenFrame?
         if settings.enableHybridVision {
+            if let displayFrame = await captureService.captureFullDisplay(for: context) {
+                storeDisplayFrame(displayFrame, key: displayCacheKey(for: displayFrame.quartzFrame))
+            }
             capturedFrame = await captureService.captureActiveWindow(for: context)
             if let f = capturedFrame, let existing, !force {
                 let chromeHash = computeChromeBorderHash(f.image)
                 let hamming = (chromeHash ^ existing.chromeHash).nonzeroBitCount
                 if hamming <= 2 {
-                    // Chrome bars (tabs/sidebar/bottom) are unchanged! Heartbeat timestamp so cache stays warm forever!
                     touchCacheHeartbeat(key: key)
                     return
                 }
@@ -274,9 +352,13 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var ocrElements: [UIElement] = []
         var iconElements: [UIElement] = []
         var chromeHash: UInt64 = 0
+        var dividerQuartzX: Double?
 
         if let f = capturedFrame {
             chromeHash = computeChromeBorderHash(f.image)
+            if let px = ocrScanner.detectLeftSidebarDividerX(in: f.image), f.image.width > 0 {
+                dividerQuartzX = f.quartzFrame.minX + (Double(px) / Double(f.image.width)) * f.quartzFrame.width
+            }
             ocrElements = ocrScanner.scanChrome(frame: f)
             iconElements = iconDetector.detect(frame: f, excludingOCRRects: ocrElements.map(\.frame))
         }
@@ -286,7 +368,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
             axElements: axElements,
             ocrElements: ocrElements,
             visionIconElements: iconElements,
-            menuItems: menus
+            menuItems: menus,
+            sidebarDividerX: dividerQuartzX
         )
         storeCache(
             snapshot: fused,
@@ -314,10 +397,15 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var iconElements: [UIElement] = []
         var chromeHash: UInt64 = 0
         var captured: CapturedScreenFrame?
+        var dividerQuartzX: Double?
 
         if settings.enableHybridVision, let f = await captureService.captureActiveWindow(for: context) {
             captured = f
             chromeHash = computeChromeBorderHash(f.image)
+            if let px = ocrScanner.detectLeftSidebarDividerX(in: f.image), f.image.width > 0 {
+                dividerQuartzX = f.quartzFrame.minX + (Double(px) / Double(f.image.width)) * f.quartzFrame.width
+            }
+            let capturedDividerX = dividerQuartzX
             ocrElements = ocrScanner.scanChrome(frame: f) { [weak self] topBarOCR in
                 guard let self, let onPartial else { return }
                 let partialFused = self.fusionEngine.fuse(
@@ -325,7 +413,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
                     axElements: axElements,
                     ocrElements: topBarOCR,
                     visionIconElements: [],
-                    menuItems: existingMenus
+                    menuItems: existingMenus,
+                    sidebarDividerX: capturedDividerX
                 )
                 onPartial(partialFused)
             }
@@ -337,7 +426,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
             axElements: axElements,
             ocrElements: ocrElements,
             visionIconElements: iconElements,
-            menuItems: existingMenus
+            menuItems: existingMenus,
+            sidebarDividerX: dividerQuartzX
         )
         storeCache(
             snapshot: fused,
@@ -406,6 +496,21 @@ final class PerceptionCoordinator: @unchecked Sendable {
         let bw = Int((context.windowFrame.width / 32.0).rounded())
         let bh = Int((context.windowFrame.height / 32.0).rounded())
         return "\(context.bundleId)|\(bx),\(by),\(bw),\(bh)"
+    }
+
+    private func displayCacheKey(for rect: ScreenRect) -> String {
+        "\(Int(rect.minX.rounded()))|\(Int(rect.minY.rounded()))|\(Int(rect.width.rounded()))|\(Int(rect.height.rounded()))"
+    }
+
+    private func storeDisplayFrame(_ frame: CapturedScreenFrame, key: String) {
+        lock.lock()
+        displayCache[key] = CachedDisplayEntry(
+            image: frame.image,
+            quartzFrame: frame.quartzFrame,
+            updatedAt: Date(),
+            perceptualHash: frame.perceptualHash
+        )
+        lock.unlock()
     }
 
     private func hasMeaningfulDiff(old: [UIElement], new: [UIElement]) -> Bool {

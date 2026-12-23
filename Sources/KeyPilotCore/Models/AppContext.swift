@@ -133,11 +133,29 @@ public enum HUDStyle: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// How KeyPilot discovers clickable targets on screen.
+public enum HintDiscoveryMode: String, Codable, CaseIterable, Equatable, Sendable {
+    /// Pure single-key organic growth: only shortcuts deliberately created via Full-Screen Grid appear on screen.
+    case organicGridOnly
+    /// Classic hybrid auto-scan: Accessibility + Vision OCR + Vision icons + learned hotspots.
+    case hybridAutoScan
+
+    public var displayTitle: String {
+        switch self {
+        case .organicGridOnly:
+            return "纯单键 · 全屏网格生长（零杂乱，推荐）"
+        case .hybridAutoScan:
+            return "自动扫描混合模式（无障碍 + OCR + 热区）"
+        }
+    }
+}
+
 /// Complete user-configurable settings persisted to disk.
 public struct KeyPilotSettings: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     public var schemaVersion: Int
+    public var discoveryMode: HintDiscoveryMode
     public var triggerMode: TriggerMode
     /// Floating status HUD appearance & anti-occlusion policy.
     public var hudStyle: HUDStyle
@@ -174,6 +192,7 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
 
     public init(
         schemaVersion: Int = KeyPilotSettings.currentSchemaVersion,
+        discoveryMode: HintDiscoveryMode = .organicGridOnly,
         triggerMode: TriggerMode = .rightCommandTapAndOptionSpace,
         hudStyle: HUDStyle = .compactAutoAvoid,
         tapMaxDurationMs: Int = 380,
@@ -186,7 +205,7 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         highlightMuscleMemoryBadges: Bool = true,
         promoteMuscleMemoryToSingleKey: Bool = true,
         autoLearnGridHotspots: Bool = true,
-        autoLearnRepeatedMouseClicks: Bool = true,
+        autoLearnRepeatedMouseClicks: Bool = false,
         maxVisibleHints: Int = 96,
         scrollSpeed: Double = 1.0,
         localLLMEndpoint: String = "http://127.0.0.1:11434/v1/chat/completions",
@@ -194,6 +213,7 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         enableLocalLLMRouter: Bool = false
     ) {
         self.schemaVersion = schemaVersion
+        self.discoveryMode = discoveryMode
         self.triggerMode = triggerMode
         self.hudStyle = hudStyle
         self.tapMaxDurationMs = tapMaxDurationMs
@@ -218,11 +238,22 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         var decodedTrigger = try c.decodeIfPresent(TriggerMode.self, forKey: .triggerMode) ?? .rightCommandTapAndOptionSpace
-        // Seamlessly migrate v0.1.0 default (hold-to-activate) to v0.1.1 tap-to-toggle so users don't have to hold modifier keys
+        // Seamlessly migrate v0.1.0 default (hold-to-activate) to tap-to-toggle
         if decodedVersion < 2 && decodedTrigger == .rightCommandHoldAndOptionSpace {
             decodedTrigger = .rightCommandTapAndOptionSpace
         }
+        // Migrate v1/v2 defaults to v3 pure single-key organic grid growth
+        let decodedDiscovery: HintDiscoveryMode
+        let decodedMouseLearn: Bool
+        if decodedVersion < 3 {
+            decodedDiscovery = .organicGridOnly
+            decodedMouseLearn = false
+        } else {
+            decodedDiscovery = try c.decodeIfPresent(HintDiscoveryMode.self, forKey: .discoveryMode) ?? .organicGridOnly
+            decodedMouseLearn = try c.decodeIfPresent(Bool.self, forKey: .autoLearnRepeatedMouseClicks) ?? false
+        }
         self.schemaVersion = Self.currentSchemaVersion
+        self.discoveryMode = decodedDiscovery
         self.triggerMode = decodedTrigger
         self.hudStyle = try c.decodeIfPresent(HUDStyle.self, forKey: .hudStyle) ?? .compactAutoAvoid
         self.tapMaxDurationMs = try c.decodeIfPresent(Int.self, forKey: .tapMaxDurationMs) ?? 380
@@ -235,7 +266,7 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         self.highlightMuscleMemoryBadges = try c.decodeIfPresent(Bool.self, forKey: .highlightMuscleMemoryBadges) ?? true
         self.promoteMuscleMemoryToSingleKey = try c.decodeIfPresent(Bool.self, forKey: .promoteMuscleMemoryToSingleKey) ?? true
         self.autoLearnGridHotspots = try c.decodeIfPresent(Bool.self, forKey: .autoLearnGridHotspots) ?? true
-        self.autoLearnRepeatedMouseClicks = try c.decodeIfPresent(Bool.self, forKey: .autoLearnRepeatedMouseClicks) ?? true
+        self.autoLearnRepeatedMouseClicks = decodedMouseLearn
         self.maxVisibleHints = try c.decodeIfPresent(Int.self, forKey: .maxVisibleHints) ?? 96
         self.scrollSpeed = try c.decodeIfPresent(Double.self, forKey: .scrollSpeed) ?? 1.0
         self.localLLMEndpoint = try c.decodeIfPresent(String.self, forKey: .localLLMEndpoint) ?? "http://127.0.0.1:11434/v1/chat/completions"

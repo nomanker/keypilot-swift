@@ -133,4 +133,42 @@ struct ElementFusionAndSearchTests {
         // Terminal prose & stray inline log token suppressed from click hints
         #expect(!titles.contains("36403"))
     }
+
+    @Test("Line-by-line OCR grouping keeps distinct visual lines separate")
+    func lineByLineOCRGrouping() {
+        let grouping = TextBlockGrouping()
+        let stacked = [
+            UIElement(id: "s1", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 50, y: 100, width: 200, height: 18), title: "first line"),
+            UIElement(id: "s2", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 50, y: 122, width: 220, height: 18), title: "second line")
+        ]
+        #expect(grouping.buildBlocks(from: stacked, lineByLine: false).count == 1)
+        #expect(grouping.buildBlocks(from: stacked, lineByLine: true).count == 2)
+
+        let splitLine = [
+            UIElement(id: "l1a", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 50, y: 100, width: 100, height: 18), title: "git status"),
+            UIElement(id: "l1b", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 158, y: 100, width: 60, height: 18), title: "--short"),
+            UIElement(id: "l2", channel: .ocr, role: .textBlock, frame: ScreenRect(x: 50, y: 122, width: 220, height: 18), title: "second line command")
+        ]
+        let lineBlocks = grouping.buildBlocks(from: splitLine, lineByLine: true)
+        #expect(lineBlocks.count == 2)
+        #expect(lineBlocks[0].text == "git status --short")
+        #expect(lineBlocks[1].text == "second line command")
+    }
+
+    @Test("ElementFusionEngine splits non-AX windows with sidebar divider into main and sidebar scroll zones")
+    func virtualSplitScrollAreas() {
+        let fusion = ElementFusionEngine()
+        let snapshot = fusion.fuse(
+            context: ctx,
+            axElements: [],
+            ocrElements: [],
+            visionIconElements: [],
+            sidebarDividerX: 220.0
+        )
+        #expect(snapshot.scrollableAreas.count == 2)
+        #expect(snapshot.scrollableAreas[0].title == "主内容区")
+        #expect(snapshot.scrollableAreas[0].frame.minX == 220.0)
+        #expect(snapshot.scrollableAreas[1].title == "左侧边栏")
+        #expect(snapshot.scrollableAreas[1].frame.maxX == 220.0)
+    }
 }

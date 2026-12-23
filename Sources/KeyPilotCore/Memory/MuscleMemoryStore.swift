@@ -20,6 +20,8 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
     /// Compact 12×12 local visual patch template around the hotspot used to verify the same icon/button
     /// is actually present on screen (prevents ghost badges on unrelated views/modals!).
     public var visualPatch: VisualPatchSignature?
+    /// When true, skip 12×12 visual verification so dynamic-text slots (e.g. tab #2 or first chat row) always show by position.
+    public var ignoreVisualCheck: Bool
     public let createdAt: Date
     public var lastUsedAt: Date
 
@@ -34,6 +36,7 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
         isPinned: Bool = false,
         isSpatialHotspot: Bool = false,
         visualPatch: VisualPatchSignature? = nil,
+        ignoreVisualCheck: Bool = false,
         createdAt: Date = Date(),
         lastUsedAt: Date = Date()
     ) {
@@ -47,6 +50,7 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
         self.isPinned = isPinned
         self.isSpatialHotspot = isSpatialHotspot
         self.visualPatch = visualPatch
+        self.ignoreVisualCheck = ignoreVisualCheck
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
     }
@@ -63,6 +67,7 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
         self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         self.isSpatialHotspot = try c.decodeIfPresent(Bool.self, forKey: .isSpatialHotspot) ?? false
         self.visualPatch = try c.decodeIfPresent(VisualPatchSignature.self, forKey: .visualPatch)
+        self.ignoreVisualCheck = try c.decodeIfPresent(Bool.self, forKey: .ignoreVisualCheck) ?? false
         self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt) ?? Date()
     }
@@ -100,11 +105,19 @@ public struct MuscleMemoryLearnResult: Equatable, Sendable {
 ///    before appearing, ensuring zero ghost badges on unrelated views/modals!
 public final class MuscleMemoryStore: @unchecked Sendable {
     public static let minimumMatchThreshold: Double = 0.72
-    /// Top 18 ergonomic home-row & upper-row single keys reserved for auto-promoted Muscle Memory bindings.
-    /// Deliberately leaves the remaining letters (C, V, B, N, M, Q, Z) available for 2-key unseen prefix expansion!
+    /// Virtual bundle ID for global full-screen hotspots (Dock, menu bar, desktop, cross-app targets).
+    public static let globalScreenBundleId = "__global_screen__"
+    /// Top 18 ergonomic home-row & upper-row single keys reserved in hybrid mode (leaving remaining letters for 2-key expansion).
     public static let singleKeyPool: [String] = [
         "F", "D", "S", "A", "J", "K", "L", "G", "H",
         "E", "R", "I", "O", "U", "W", "T", "Y", "P"
+    ]
+    /// Full 35 single-key pool used in Pure Single-Key Organic Grid mode (strictly 1 keystroke per target).
+    public static let allSingleKeyPool: [String] = [
+        "F", "D", "S", "A", "J", "K", "L", "G", "H",
+        "E", "R", "I", "O", "U", "W", "T", "Y", "P",
+        "C", "V", "B", "N", "M", "Q", "X", "Z",
+        "1", "2", "3", "4", "5", "6", "7", "8", "9"
     ]
 
     private let lock = NSLock()
@@ -280,18 +293,35 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         return result
     }
 
-    /// Saves a Spatial Hotspot learned from `;` Grid click or repeated physical Mouse clicks,
-    /// attaching its 12×12 `visualPatch` template and assigning an ergonomic single-key shortcut!
+    /// Saves a Spatial Hotspot learned from Full-Screen Grid or repeated physical Mouse clicks,
+    /// attaching its 12×12 `visualPatch` template and assigning an ergonomic single-key shortcut.
+    /// When `isGlobalScreen` is true (e.g. Dock, menu bar, desktop), the hotspot is anchored to `context.screenFrame`
+    /// under `globalScreenBundleId` so it stays reachable across every application.
     @discardableResult
     public func recordSpatialHotspot(
         at point: ScreenPoint,
         context: AppContext,
         visualPatch: VisualPatchSignature?,
         label: String? = nil,
+        isGlobalScreen: Bool = false,
         promoteToSingleKey: Bool = true,
+        useFullSingleKeyPool: Bool = false,
         alphabet: String = StableHintAllocator.defaultAlphabet,
         now: Date = Date()
     ) -> MuscleMemoryLearnResult {
+        let targetBundleId = isGlobalScreen ? Self.globalScreenBundleId : context.bundleId
+        let targetAppName = isGlobalScreen ? "全屏热区" : context.appName
+        let anchorContext = isGlobalScreen
+            ? AppContext(
+                bundleId: Self.globalScreenBundleId,
+                appName: "全屏热区",
+                pid: 0,
+                windowTitle: "",
+                windowFrame: context.screenFrame,
+                screenFrame: context.screenFrame
+            )
+            : context
+
         let probe = UIElement(
             id: "spatial-probe",
             channel: .grid,
@@ -299,7 +329,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             frame: ScreenRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32),
             title: ""
         )
-        let fp = SemanticFingerprint.make(for: probe, in: context)
+        let fp = SemanticFingerprint.make(for: probe, in: anchorContext)
         let cornerName: String
         switch fp.cornerAnchor {
         case .topLeft: cornerName = "左上"
@@ -307,9 +337,10 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         case .bottomLeft: cornerName = "左下"
         case .bottomRight: cornerName = "右下"
         }
+        let prefix = isGlobalScreen ? "全屏热区" : "空间热区"
         let defaultLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? label!
-            : "空间热区 (\(cornerName) \(Int(fp.cornerOffsetX.rounded())),\(Int(fp.cornerOffsetY.rounded())))"
+            : "\(prefix) (\(cornerName) \(Int(fp.cornerOffsetX.rounded())),\(Int(fp.cornerOffsetY.rounded())))"
 
         lock.lock()
         let result: MuscleMemoryLearnResult
@@ -324,8 +355,8 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             }
             var didPromote = false
             if promoteToSingleKey && !existing.isPinned && existing.code.count > 1 {
-                let otherCodes = Set(bindings.enumerated().filter { $0.offset != idx && $0.element.appBundleId == context.bundleId }.map(\.element.code))
-                if let sk = pickFreeSingleKey(existing: otherCodes) {
+                let otherCodes = occupiedCodesLocked(forApp: targetBundleId, includeGlobal: !isGlobalScreen, excludingIndex: idx)
+                if let sk = pickFreeSingleKey(existing: otherCodes, useFullPool: useFullSingleKeyPool) {
                     existing.code = sk
                     didPromote = true
                 }
@@ -333,20 +364,23 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             bindings[idx] = existing
             result = MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false, promotedToSingleKey: didPromote)
         } else {
-            let existingAppCodes = Set(bindings.filter { $0.appBundleId == context.bundleId }.map(\.code))
+            let existingCodes = occupiedCodesLocked(forApp: targetBundleId, includeGlobal: !isGlobalScreen, excludingIndex: nil)
             let chosenCode: String
             let didPromote: Bool
-            if promoteToSingleKey, let sk = pickFreeSingleKey(existing: existingAppCodes) {
+            if promoteToSingleKey, let sk = pickFreeSingleKey(existing: existingCodes, useFullPool: useFullSingleKeyPool) {
+                chosenCode = sk
+                didPromote = true
+            } else if useFullSingleKeyPool, let sk = pickFreeSingleKey(existing: existingCodes, useFullPool: true) {
                 chosenCode = sk
                 didPromote = true
             } else {
-                chosenCode = pickShortestConflictFreeCode(existing: existingAppCodes, alphabet: alphabet)
+                chosenCode = pickShortestConflictFreeCode(existing: existingCodes, alphabet: alphabet)
                 didPromote = chosenCode.count == 1
             }
 
             let created = MuscleMemoryBinding(
-                appBundleId: context.bundleId,
-                appName: context.appName,
+                appBundleId: targetBundleId,
+                appName: targetAppName,
                 code: chosenCode,
                 fingerprint: fp,
                 displayLabel: defaultLabel,
@@ -367,64 +401,102 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         return result
     }
 
-    /// Projects saved Spatial Hotspots for `context.bundleId` onto the live window,
-    /// running sub-millisecond 12×12 visual patch verification (NCC + ±10pt micro-shift tracking)
-    /// whenever `liveImage` is available so hotspots ONLY appear on matching views/modals!
+    /// Projects saved Spatial Hotspots for BOTH `context.bundleId` (window-anchored) AND `globalScreenBundleId`
+    /// (screen-anchored, e.g. Dock/menu bar/desktop) onto the live display, running sub-millisecond 12×12 visual
+    /// patch verification (NCC + ±10pt micro-shift tracking) unless `ignoreVisualCheck` is enabled.
     public func verifiedSpatialHotspotElements(
         for context: AppContext,
         liveImage: CGImage?,
         windowQuartzFrame: ScreenRect,
         existingElements: [UIElement]
     ) -> [UIElement] {
-        let hotspots = spatialHotspots(forApp: context.bundleId)
-        guard !hotspots.isEmpty, !context.windowFrame.isEmpty else { return [] }
-
         var injected: [UIElement] = []
-        for binding in hotspots {
-            guard binding.fingerprint.windowClass == context.windowClassSignature else { continue }
-            let expectedPt = binding.fingerprint.projectPoint(in: context.windowFrame)
 
-            let finalPt: ScreenPoint
-            let confidence: Double
-            if let liveImage, let storedPatch = binding.visualPatch, storedPatch.hasVisualStructure {
-                guard let match = storedPatch.verifyAndRefineLocation(
-                    in: liveImage,
-                    windowQuartzFrame: windowQuartzFrame,
-                    expectedPoint: expectedPt,
-                    maxShiftPt: 10.0,
-                    stepPt: 5.0,
-                    threshold: 0.60
-                ) else {
-                    // Visual mismatch -> user is on a different tab/dialog/view inside the app; hide cleanly!
-                    continue
+        // 1. Per-app window-anchored hotspots
+        if !context.windowFrame.isEmpty {
+            let appHotspots = spatialHotspots(forApp: context.bundleId)
+            for binding in appHotspots {
+                guard binding.fingerprint.windowClass == context.windowClassSignature else { continue }
+                if let elem = verifyAndBuildHotspotElement(
+                    binding: binding,
+                    projectionFrame: context.windowFrame,
+                    liveImage: liveImage,
+                    imageQuartzFrame: windowQuartzFrame,
+                    existingElements: existingElements + injected
+                ) {
+                    injected.append(elem)
                 }
-                finalPt = match.matchedPoint
-                confidence = match.score
-            } else {
-                finalPt = expectedPt
-                confidence = 0.85
             }
-
-            // Skip injecting a duplicate synthetic element if AX/OCR already discovered a control right here
-            let alreadyCovered = existingElements.contains { elem in
-                elem.frame.center.distance(to: finalPt) <= 18.0
-            }
-            if alreadyCovered { continue }
-
-            let rect = ScreenRect(x: finalPt.x - 16.0, y: finalPt.y - 16.0, width: 32.0, height: 32.0)
-            injected.append(
-                UIElement(
-                    id: "hotspot-\(binding.id)",
-                    channel: .grid,
-                    role: .icon,
-                    frame: rect,
-                    title: binding.displayLabel,
-                    axIdentifier: "keypilot.hotspot.\(binding.id)",
-                    confidence: confidence
-                )
-            )
         }
+
+        // 2. Global full-screen-anchored hotspots (reachable from any app!)
+        if !context.screenFrame.isEmpty && context.bundleId != Self.globalScreenBundleId {
+            let globalHotspots = spatialHotspots(forApp: Self.globalScreenBundleId)
+            for binding in globalHotspots {
+                if let elem = verifyAndBuildHotspotElement(
+                    binding: binding,
+                    projectionFrame: context.screenFrame,
+                    liveImage: liveImage,
+                    imageQuartzFrame: windowQuartzFrame,
+                    existingElements: existingElements + injected
+                ) {
+                    injected.append(elem)
+                }
+            }
+        }
+
         return injected
+    }
+
+    private func verifyAndBuildHotspotElement(
+        binding: MuscleMemoryBinding,
+        projectionFrame: ScreenRect,
+        liveImage: CGImage?,
+        imageQuartzFrame: ScreenRect,
+        existingElements: [UIElement]
+    ) -> UIElement? {
+        let expectedPt = binding.fingerprint.projectPoint(in: projectionFrame)
+
+        let finalPt: ScreenPoint
+        let confidence: Double
+        if !binding.ignoreVisualCheck,
+           let liveImage,
+           let storedPatch = binding.visualPatch,
+           storedPatch.hasVisualStructure,
+           imageQuartzFrame.contains(expectedPt) {
+            guard let match = storedPatch.verifyAndRefineLocation(
+                in: liveImage,
+                windowQuartzFrame: imageQuartzFrame,
+                expectedPoint: expectedPt,
+                maxShiftPt: 10.0,
+                stepPt: 5.0,
+                threshold: 0.56
+            ) else {
+                // Visual mismatch -> hide cleanly on unrelated views/modals!
+                return nil
+            }
+            finalPt = match.matchedPoint
+            confidence = match.score
+        } else {
+            finalPt = expectedPt
+            confidence = binding.ignoreVisualCheck ? 0.90 : 0.85
+        }
+
+        let alreadyCovered = existingElements.contains { elem in
+            elem.frame.center.distance(to: finalPt) <= 18.0
+        }
+        if alreadyCovered { return nil }
+
+        let rect = ScreenRect(x: finalPt.x - 16.0, y: finalPt.y - 16.0, width: 32.0, height: 32.0)
+        return UIElement(
+            id: "hotspot-\(binding.id)",
+            channel: .grid,
+            role: .icon,
+            frame: rect,
+            title: binding.displayLabel,
+            axIdentifier: "keypilot.hotspot.\(binding.id)",
+            confidence: confidence
+        )
     }
 
     /// Called when the user triggers an element via Search Mode.
@@ -548,6 +620,18 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         saveToDisk(snapshot)
     }
 
+    public func toggleIgnoreVisualCheck(id: String) {
+        lock.lock()
+        guard let idx = bindings.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        bindings[idx].ignoreVisualCheck.toggle()
+        let snapshot = bindings
+        lock.unlock()
+        saveToDisk(snapshot)
+    }
+
     public func removeBinding(id: String) {
         lock.lock()
         bindings.removeAll { $0.id == id }
@@ -575,21 +659,33 @@ public final class MuscleMemoryStore: @unchecked Sendable {
     // MARK: - Private helpers
 
     /// Upgrades any legacy unpinned multi-letter bindings (e.g. `NO`, `NG`) in existing `muscle-memory.json`
-    /// into ergonomic single keys from `singleKeyPool` so users immediately enjoy 1-key muscle memory.
+    /// into ergonomic single keys from `allSingleKeyPool` so users immediately enjoy 1-key muscle memory.
     private func upgradeLegacyMultiKeyBindingsIfNeeded() {
         lock.lock()
         var changed = false
-        let apps = Set(bindings.map(\.appBundleId))
+        let globalCodes = Set(bindings.filter { $0.appBundleId == Self.globalScreenBundleId && ($0.isPinned || $0.code.count == 1) }.map(\.code))
+        let apps = Set(bindings.map(\.appBundleId)).sorted { lhs, rhs in
+            if lhs == Self.globalScreenBundleId { return true }
+            if rhs == Self.globalScreenBundleId { return false }
+            return lhs < rhs
+        }
+        var upgradedGlobalCodes = globalCodes
         for appId in apps {
             var usedCodes = Set(bindings.filter { $0.appBundleId == appId && ($0.isPinned || $0.code.count == 1) }.map(\.code))
+            if appId != Self.globalScreenBundleId {
+                usedCodes.formUnion(upgradedGlobalCodes)
+            }
             let candidateIndices = bindings.indices
                 .filter { bindings[$0].appBundleId == appId && !bindings[$0].isPinned && bindings[$0].code.count > 1 }
                 .sorted { bindings[$0].priorityScore > bindings[$1].priorityScore }
 
             for idx in candidateIndices {
-                if let singleKey = pickFreeSingleKey(existing: usedCodes) {
+                if let singleKey = pickFreeSingleKey(existing: usedCodes, useFullPool: true) {
                     bindings[idx].code = singleKey
                     usedCodes.insert(singleKey)
+                    if appId == Self.globalScreenBundleId {
+                        upgradedGlobalCodes.insert(singleKey)
+                    }
                     changed = true
                 }
             }
@@ -599,6 +695,16 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         if changed {
             saveToDisk(snapshot)
         }
+    }
+
+    private func occupiedCodesLocked(forApp bundleId: String, includeGlobal: Bool, excludingIndex: Int?) -> Set<String> {
+        Set(bindings.enumerated().compactMap { idx, b in
+            if let excludingIndex, idx == excludingIndex { return nil }
+            if b.appBundleId == bundleId || (includeGlobal && b.appBundleId == Self.globalScreenBundleId) {
+                return b.code
+            }
+            return nil
+        })
     }
 
     private func findMatchingIndexLocked(for fingerprint: SemanticFingerprint) -> Int? {
@@ -660,8 +766,9 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         return false
     }
 
-    private func pickFreeSingleKey(existing: Set<String>) -> String? {
-        for key in Self.singleKeyPool {
+    private func pickFreeSingleKey(existing: Set<String>, useFullPool: Bool = false) -> String? {
+        let pool = useFullPool ? Self.allSingleKeyPool : Self.singleKeyPool
+        for key in pool {
             if !hasPrefixConflict(candidate: key, existing: existing) {
                 return key
             }

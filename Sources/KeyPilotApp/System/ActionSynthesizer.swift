@@ -121,6 +121,38 @@ final class ActionSynthesizer: @unchecked Sendable {
         }
     }
 
+    /// Smoothly drags from start to end to select text natively, then posts synthetic ⌘+C so the selection lands on the clipboard.
+    func performDragSelectAndCopy(
+        trajectory: DragTrajectory,
+        targetPid: Int32 = 0,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
+        performDrag(trajectory: trajectory) {
+            self.workQueue.async {
+                if targetPid > 0, let app = NSRunningApplication(processIdentifier: targetPid), !app.isActive {
+                    app.activate(options: [])
+                }
+                usleep(55_000)
+                let source = CGEventSource(stateID: .privateState)
+                // Virtual keyCode 8 = 'C' with Command modifier
+                if let down = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: true) {
+                    down.flags = .maskCommand
+                    down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                    down.post(tap: .cghidEventTap)
+                }
+                usleep(25_000)
+                if let up = CGEvent(keyboardEventSource: source, virtualKey: 8, keyDown: false) {
+                    up.flags = .maskCommand
+                    up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                    up.post(tap: .cghidEventTap)
+                }
+                if let completion {
+                    DispatchQueue.main.async { completion() }
+                }
+            }
+        }
+    }
+
     /// Performs a smooth trackpad-like inertial scroll centered at `targetPoint`.
     func performSmoothScroll(at targetPoint: ScreenPoint, dx: Double, dy: Double, speedMultiplier: Double = 1.0) {
         let frames = physics.momentumBurst(dx: dx, dy: dy, speedMultiplier: speedMultiplier)

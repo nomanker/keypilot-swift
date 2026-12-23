@@ -371,6 +371,109 @@ struct MuscleMemoryTests {
         #expect(promoted?.clickCount == 2)
     }
 
+    @Test("Full 35 single-key pool allocates strictly 1-char codes without global/app collisions")
+    func fullSingleKeyPoolAndGlobalHotspotCollisionFree() {
+        let store = MuscleMemoryStore.inMemory()
+        let appCtx = makeContext(bundleId: "com.herdr.app", windowFrame: ScreenRect(x: 100, y: 60, width: 1200, height: 800))
+
+        // Add 3 global screen hotspots (e.g. Dock/menu bar outside app window)
+        var usedGlobal = Set<String>()
+        for i in 0..<3 {
+            let pt = ScreenPoint(x: 400 + Double(i * 80), y: 1100)
+            let res = store.recordSpatialHotspot(
+                at: pt,
+                context: appCtx,
+                visualPatch: nil,
+                isGlobalScreen: true,
+                promoteToSingleKey: true,
+                useFullSingleKeyPool: true
+            )
+            #expect(res.binding.code.count == 1)
+            #expect(res.binding.appBundleId == MuscleMemoryStore.globalScreenBundleId)
+            #expect(!usedGlobal.contains(res.binding.code))
+            usedGlobal.insert(res.binding.code)
+        }
+
+        // Add 26 app-window hotspots -> ALL must be strictly 1-char codes and NOT collide with global codes!
+        var usedApp = Set<String>()
+        for i in 0..<26 {
+            let col = Double(i % 6)
+            let row = Double(i / 6)
+            let pt = ScreenPoint(x: 150 + col * 140, y: 120 + row * 120)
+            let res = store.recordSpatialHotspot(
+                at: pt,
+                context: appCtx,
+                visualPatch: nil,
+                isGlobalScreen: false,
+                promoteToSingleKey: true,
+                useFullSingleKeyPool: true
+            )
+            #expect(res.binding.code.count == 1, "Expected 1-char key, got '\(res.binding.code)'")
+            #expect(!usedGlobal.contains(res.binding.code), "App hotspot collided with global hotspot code '\(res.binding.code)'")
+            #expect(!usedApp.contains(res.binding.code), "Duplicate app hotspot code '\(res.binding.code)'")
+            usedApp.insert(res.binding.code)
+        }
+
+        // Verify cross-app injection of global hotspots into a completely different app
+        let otherCtx = makeContext(bundleId: "com.apple.Safari", windowFrame: ScreenRect(x: 200, y: 80, width: 1000, height: 700))
+        let injectedGlobal = store.verifiedSpatialHotspotElements(
+            for: otherCtx,
+            liveImage: nil,
+            windowQuartzFrame: otherCtx.screenFrame,
+            existingElements: []
+        )
+        #expect(injectedGlobal.count == 3)
+
+        // Verify singleKeyOnly allocator returns ONLY matched learned bindings
+        let allocator = StableHintAllocator()
+        let unseen = UIElement(id: "unseen", channel: .accessibility, role: .button, frame: ScreenRect(x: 900, y: 500, width: 60, height: 30), title: "Random")
+        let allocated = allocator.allocate(
+            elements: injectedGlobal + [unseen],
+            context: otherCtx,
+            memoryStore: store,
+            singleKeyOnly: true
+        )
+        #expect(allocated.count == 3)
+        #expect(allocated.allSatisfy { $0.code.count == 1 && $0.isFromMuscleMemory })
+        assertPrefixFree(allocated)
+    }
+
+    @Test("ignoreVisualCheck keeps hotspot visible when live image changes completely")
+    func ignoreVisualCheckOverridesMismatch() throws {
+        func makeGrayImage(drawBox: Bool) -> CGImage {
+            let w = 200, h = 200
+            var pixels = [UInt8](repeating: 25, count: w * h)
+            if drawBox {
+                // Draw a 24x24 icon centered inside the 40x40 patch at (160, 40) so patch has crisp edges (high stdDev)
+                for y in 28..<52 {
+                    for x in 148..<172 {
+                        pixels[y * w + x] = 220
+                    }
+                }
+            }
+            let cs = CGColorSpaceCreateDeviceGray()
+            let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            return ctx.makeImage()!
+        }
+
+        let winRect = ScreenRect(x: 0, y: 0, width: 200, height: 200)
+        let appCtx = makeContext(bundleId: "com.dynamic.tabs", windowFrame: winRect)
+        let pt = ScreenPoint(x: 160, y: 40)
+
+        let patch = try #require(VisualPatchSignature.extract(from: makeGrayImage(drawBox: true), windowQuartzFrame: winRect, at: pt))
+        let store = MuscleMemoryStore.inMemory()
+        let res = store.recordSpatialHotspot(at: pt, context: appCtx, visualPatch: patch, label: "标签槽位 1")
+
+        let changedImage = makeGrayImage(drawBox: false)
+        // Default ignoreVisualCheck == false -> hidden on mismatch
+        #expect(store.verifiedSpatialHotspotElements(for: appCtx, liveImage: changedImage, windowQuartzFrame: winRect, existingElements: []).isEmpty)
+
+        // Toggle ignoreVisualCheck == true -> stays visible strictly by position!
+        store.toggleIgnoreVisualCheck(id: res.binding.id)
+        let visible = store.verifiedSpatialHotspotElements(for: appCtx, liveImage: changedImage, windowQuartzFrame: winRect, existingElements: [])
+        #expect(visible.count == 1)
+    }
+
     private func assertPrefixFree(_ hints: [AssignedHint]) {
         let codes = hints.map(\.code)
         #expect(Set(codes).count == codes.count)

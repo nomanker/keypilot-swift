@@ -65,25 +65,56 @@ public final class ElementFusionEngine: Sendable {
         axElements: [UIElement],
         ocrElements: [UIElement],
         visionIconElements: [UIElement],
-        menuItems: [UIElement] = []
+        menuItems: [UIElement] = [],
+        sidebarDividerX: Double? = nil
     ) -> FusedPerceptionSnapshot {
         let start = CFAbsoluteTimeGetCurrent()
         let screenBounds = context.screenFrame
         let winFrame = context.windowFrame.isEmpty ? screenBounds : context.windowFrame
 
-        // 1. Separate specialized AX elements (scrollable containers & sliders)
+        // 1. Separate specialized AX elements (scrollable containers & sliders).
+        //    For non-AX split-pane apps (e.g. Herdr, Electron canvas, games), automatically create
+        //    both Main Pane + Left Sidebar virtual scroll zones when a sidebar divider is detected!
         var scrollAreas = axElements.filter { $0.isScrollable || $0.role == .scrollArea }
         if scrollAreas.isEmpty && !context.windowFrame.isEmpty {
-            scrollAreas.append(
-                UIElement(
-                    id: "fallback-window-scroll",
-                    channel: .accessibility,
-                    role: .scrollArea,
-                    frame: context.windowFrame,
-                    title: context.appName,
-                    isScrollable: true
+            if let divX = sidebarDividerX,
+               divX > winFrame.minX + 70,
+               divX < winFrame.maxX - 160 {
+                let topInset = min(64.0, winFrame.height * 0.12)
+                let contentY = winFrame.minY + topInset
+                let contentH = max(80.0, winFrame.height - topInset)
+                scrollAreas.append(
+                    UIElement(
+                        id: "virtual-scroll-main",
+                        channel: .accessibility,
+                        role: .scrollArea,
+                        frame: ScreenRect(x: divX, y: contentY, width: winFrame.maxX - divX, height: contentH),
+                        title: "主内容区",
+                        isScrollable: true
+                    )
                 )
-            )
+                scrollAreas.append(
+                    UIElement(
+                        id: "virtual-scroll-sidebar",
+                        channel: .accessibility,
+                        role: .scrollArea,
+                        frame: ScreenRect(x: winFrame.minX, y: contentY, width: divX - winFrame.minX, height: contentH),
+                        title: "左侧边栏",
+                        isScrollable: true
+                    )
+                )
+            } else {
+                scrollAreas.append(
+                    UIElement(
+                        id: "fallback-window-scroll",
+                        channel: .accessibility,
+                        role: .scrollArea,
+                        frame: context.windowFrame,
+                        title: context.appName,
+                        isScrollable: true
+                    )
+                )
+            }
         }
 
         let sliders = (axElements + visionIconElements).filter { $0.isSlider || $0.role == .slider }

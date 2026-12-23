@@ -180,16 +180,27 @@ private struct GeneralSettingsTab: View {
                     .padding(8)
                 }
 
-                GroupBox("三通道感知、单键升级与空间热区自学习") {
+                GroupBox("发现模式、单键生长与空间热区") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("启用混合视觉兼容（暗色曝光增强 OCR + 端侧图标检测）", isOn: $settingsStore.settings.enableHybridVision)
-                        Toggle("启用后台脏区域预热（16 窗口 LRU 内存直出 <5ms 秒出）", isOn: $settingsStore.settings.enableBackgroundPrewarm)
-                        Toggle("自动激活 Electron / Chromium 应用的无障碍树", isOn: $settingsStore.settings.autoEnableElectronAccessibility)
+                        Picker("标号发现模式", selection: $settingsStore.settings.discoveryMode) {
+                            ForEach(HintDiscoveryMode.allCases, id: \.self) { mode in
+                                Text(mode.displayTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.radioGroup)
+                        Text("纯单键模式下屏幕只会出现你通过全屏网格亲自点过的单键热区，零杂乱标号；没有热区时呼出直接进入全屏网格。")
+                            .font(.caption).foregroundColor(.secondary)
+
+                        Divider()
+
+                        Toggle("启用 12×12 图像校验与全屏截图预热（切换弹窗不乱弹热区）", isOn: $settingsStore.settings.enableHybridVision)
+                        Toggle("启用后台脏区域预热（<3ms 秒出）", isOn: $settingsStore.settings.enableBackgroundPrewarm)
+                        Toggle("自动激活 Electron / Chromium 应用的无障碍树（混合模式）", isOn: $settingsStore.settings.autoEnableElectronAccessibility)
                         Toggle("金色高亮已记住的肌肉记忆快捷键（★ 徽标）", isOn: $settingsStore.settings.highlightMuscleMemoryBadges)
-                        Toggle("双键记忆自动升级为单个顺手按键（如 NG→F；原本是单键则保持不变）", isOn: $settingsStore.settings.promoteMuscleMemoryToSingleKey)
-                        Toggle("; 网格点击自动记住为空间热区（含 12×12 图像校验；Shift+Space 临时点不记）", isOn: $settingsStore.settings.autoLearnGridHotspots)
-                        Toggle("后台静默学习鼠标高频点击盲区（同一图标位置点满 2 次自动收编为单键）", isOn: $settingsStore.settings.autoLearnRepeatedMouseClicks)
-                        Toggle("文字搜屏点击后自动记住永久快捷键并提示", isOn: $settingsStore.settings.teachShortcutsFromSearch)
+                        Toggle("双键记忆自动升级为单个顺手按键（原本是单键则保持不变）", isOn: $settingsStore.settings.promoteMuscleMemoryToSingleKey)
+                        Toggle("全屏网格 Space/Enter 点击自动记住为单键热区（⇧Space 临时点不记）", isOn: $settingsStore.settings.autoLearnGridHotspots)
+                        Toggle("后台静默学习鼠标高频点击盲区（默认关闭，仅网格生长）", isOn: $settingsStore.settings.autoLearnRepeatedMouseClicks)
+                        Toggle("文字搜屏点击后自动记住永久快捷键并提示（混合模式）", isOn: $settingsStore.settings.teachShortcutsFromSearch)
 
                         HStack {
                             Text("平滑滚动速度倍率：\(String(format: "%.1fx", settingsStore.settings.scrollSpeed))")
@@ -292,12 +303,17 @@ private struct MuscleMemoryInspectorTab: View {
                                     HStack(spacing: 6) {
                                         Text(binding.displayLabel).font(.body.weight(.medium))
                                         if binding.isSpatialHotspot {
-                                            Text(binding.visualPatch != nil ? "空间热区·图像校验" : "空间热区")
+                                            let isGlobal = binding.appBundleId == MuscleMemoryStore.globalScreenBundleId
+                                            let badgeText: String = isGlobal
+                                                ? "全屏单键热区"
+                                                : (binding.ignoreVisualCheck ? "窗口热区·纯位置" : (binding.visualPatch != nil ? "窗口热区·图像校验" : "窗口热区"))
+                                            let badgeColor: Color = isGlobal ? .purple : (binding.ignoreVisualCheck ? .teal : .blue)
+                                            Text(badgeText)
                                                 .font(.caption2.bold())
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
-                                                .background(Color.blue.opacity(0.18))
-                                                .foregroundColor(.blue)
+                                                .background(badgeColor.opacity(0.18))
+                                                .foregroundColor(badgeColor)
                                                 .clipShape(Capsule())
                                         }
                                     }
@@ -307,6 +323,17 @@ private struct MuscleMemoryInspectorTab: View {
                             }
 
                             Spacer()
+
+                            if binding.isSpatialHotspot {
+                                Button {
+                                    controller.memoryStore.toggleIgnoreVisualCheck(id: binding.id)
+                                    reload()
+                                } label: {
+                                    Image(systemName: binding.ignoreVisualCheck ? "eye.slash.fill" : "eye")
+                                        .foregroundColor(binding.ignoreVisualCheck ? .teal : .secondary)
+                                }
+                                .help(binding.ignoreVisualCheck ? "当前已忽略图像变化（点击恢复图像校验）" : "忽略图像变化，始终按位置显示（适合动态标签槽位）")
+                            }
 
                             Button {
                                 editingBindingId = binding.id
@@ -436,15 +463,15 @@ private struct MacrosAndAITab: View {
 
 private struct CheatSheetTab: View {
     private let rows: [(String, String, String)] = [
-        ("单按右 ⌘（松手即可）", "呼出 / 退出操控层", "无需一直按住！点完目标自动退出；右 ⌘+C 等组合键原样透传"),
+        ("单按右 ⌘（松手即可）", "呼出 / 退出操控层", "纯单键模式下若当前无热区，直接弹出全屏网格；点完自动退出"),
         ("⌥ + Space", "备用切换快捷键", "同样可随时呼出/关闭，按 Esc 退出"),
-        ("直接敲字母标号", "点击元素并记住", "金色标号 = 肌肉记忆；Shift=右键，⌥=双击，⌃=仅悬停"),
-        ("继续输入文字 或 /", "全屏文字搜屏", "支持中文与拼音首字母（如 fs→发送），搜中后自动记住永久快捷键"),
+        ("Space / ;", "全屏网格生长单键", "覆盖整块显示器（含菜单栏与 Dock）；QWE/ASD/ZXC 缩放，Space 记住，⇧Space 临时点"),
+        ("单个按键", "点击已生长热区", "35 个纯单键（字母+1-9）；窗口内按窗口锚定，窗口外全屏通用；Shift=右键"),
+        ("网格内 V", "划选并原生 ⌘C 复制", "移到起点按 V → 移到终点再按 V 自动平滑拖选并复制"),
+        (".", "段落/逐行 OCR 复制", "Tab 切换段落/逐行；敲标号整块复制，Shift+起点→终点复制区间"),
+        ("↑↓←→ 或 ]", "平滑惯性滚动", "Space/⇧Space 半页翻屏，J/K/H/L 滚动，Tab 自动切换主内容区↔左侧边栏"),
         ("?", "开关快捷键帮助卡", "极简模式下不遮挡界面，忘记按键时按 ? 随时查看"),
-        (";", "3×3 像素网格", "QWE/ASD/ZXC 递归缩放，HJKL 微调，F 全屏，Space 点击（100% 应用兼容）"),
         (",", "两步抓放拖拽", "先敲起点标号，再敲终点标号，平滑模拟鼠标拖拽"),
-        (".", "OCR 选字复制", "敲标号复制整段；Shift+标号 选起点，再敲终点复制区间"),
-        ("] 或 ↑/↓", "平滑惯性滚动", "J/K/H/L 平滑滚动，D/U 翻页，Tab 切换页面内的多个滚动容器"),
         ("[", "窗口平铺与多屏", "H/L/K/J 半屏，M 铺满，C 居中，1/2/3 三分屏，D/A 跨显示器，Tab 切窗"),
         ("=", "滑块与进度条", "H/L ±5%，Shift±1%，0-9 直接跳 0%~90%，Tab 切滑块"),
         ("\\", "菜单栏与宏面板", "直接搜索并执行任意四级深层菜单项（AXPress）或已录制宏")
