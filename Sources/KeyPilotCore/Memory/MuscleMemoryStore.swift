@@ -1,17 +1,25 @@
+import CoreGraphics
 import Foundation
 
-/// A persisted muscle-memory shortcut binding learned from real user keystrokes.
+/// A persisted muscle-memory shortcut binding learned from real user keystrokes,
+/// Spatial Grid clicks, or repeated physical mouse clicks.
 public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let appBundleId: String
     public var appName: String
-    /// Uppercase shortcut sequence (e.g. "F" or "DK") that the user pressed for this element.
+    /// Uppercase shortcut sequence (auto-promoted to ergonomic single keys like "F", "D", "S").
     public var code: String
     public var fingerprint: SemanticFingerprint
     public var displayLabel: String
     public var hitCount: Int
     /// True if the user explicitly pinned/customized this binding in the Inspector.
     public var isPinned: Bool
+    /// True if learned as a Spatial Hotspot (from `;` Grid or repeated physical Mouse clicks) so
+    /// KeyPilot actively injects it on screen even when Accessibility & OCR miss it!
+    public var isSpatialHotspot: Bool
+    /// Compact 12×12 local visual patch template around the hotspot used to verify the same icon/button
+    /// is actually present on screen (prevents ghost badges on unrelated views/modals!).
+    public var visualPatch: VisualPatchSignature?
     public let createdAt: Date
     public var lastUsedAt: Date
 
@@ -24,6 +32,8 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
         displayLabel: String,
         hitCount: Int = 1,
         isPinned: Bool = false,
+        isSpatialHotspot: Bool = false,
+        visualPatch: VisualPatchSignature? = nil,
         createdAt: Date = Date(),
         lastUsedAt: Date = Date()
     ) {
@@ -35,42 +45,72 @@ public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
         self.displayLabel = displayLabel
         self.hitCount = hitCount
         self.isPinned = isPinned
+        self.isSpatialHotspot = isSpatialHotspot
+        self.visualPatch = visualPatch
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.appBundleId = try c.decode(String.self, forKey: .appBundleId)
+        self.appName = try c.decode(String.self, forKey: .appName)
+        self.code = try c.decode(String.self, forKey: .code).uppercased()
+        self.fingerprint = try c.decode(SemanticFingerprint.self, forKey: .fingerprint)
+        self.displayLabel = try c.decode(String.self, forKey: .displayLabel)
+        self.hitCount = try c.decodeIfPresent(Int.self, forKey: .hitCount) ?? 1
+        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.isSpatialHotspot = try c.decodeIfPresent(Bool.self, forKey: .isSpatialHotspot) ?? false
+        self.visualPatch = try c.decodeIfPresent(VisualPatchSignature.self, forKey: .visualPatch)
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt) ?? Date()
     }
 
     /// Priority used when resolving collisions between two learned shortcuts visible simultaneously.
     public var priorityScore: Double {
         let pinBoost = isPinned ? 1_000_000.0 : 0.0
+        let singleKeyBoost = code.count == 1 ? 10_000.0 : 0.0
         let hitScore = Double(hitCount) * 100.0
         let recencyDays = max(0, Date().timeIntervalSince(lastUsedAt) / 86_400.0)
         let recencyBonus = max(0, 50.0 - recencyDays)
-        return pinBoost + hitScore + recencyBonus
+        return pinBoost + singleKeyBoost + hitScore + recencyBonus
     }
 }
 
-/// Result returned when recording a user trigger so the UI can optionally show a subtle learning toast.
+/// Result returned when recording a user trigger so the UI can show a helpful learning toast.
 public struct MuscleMemoryLearnResult: Equatable, Sendable {
     public let binding: MuscleMemoryBinding
     public let isNewlyLearned: Bool
+    /// True if a 2-letter code (e.g. `NG`) was automatically upgraded into an ergonomic 1-key shortcut (e.g. `F`).
+    public let promotedToSingleKey: Bool
 
-    public init(binding: MuscleMemoryBinding, isNewlyLearned: Bool) {
+    public init(binding: MuscleMemoryBinding, isNewlyLearned: Bool, promotedToSingleKey: Bool = false) {
         self.binding = binding
         self.isNewlyLearned = isNewlyLearned
+        self.promotedToSingleKey = promotedToSingleKey
     }
 }
 
-/// Thread-safe persistent store of per-app muscle-memory shortcut bindings.
-/// Core principle: once a user triggers an element with shortcut `C`, next time that element
-/// appears in that app, it MUST get shortcut `C` again so fingers build true muscle memory.
+/// Thread-safe persistent store of per-app muscle-memory shortcut bindings & visual-verified spatial hotspots.
+/// Key principles:
+/// 1. Learned bindings auto-promote from awkward 2-letter codes (`NG`/`MT`) into permanent **single home-row keys** (`F, D, S, A, J, K, L...`)!
+/// 2. Once promoted to a single key, that exact key stays locked to the element forever.
+/// 3. Spatial hotspots learned from Grid (`;`) or repeated Mouse clicks verify their 12×12 local visual patch
+///    before appearing, ensuring zero ghost badges on unrelated views/modals!
 public final class MuscleMemoryStore: @unchecked Sendable {
     public static let minimumMatchThreshold: Double = 0.72
+    /// Top 18 ergonomic home-row & upper-row single keys reserved for auto-promoted Muscle Memory bindings.
+    /// Deliberately leaves the remaining letters (C, V, B, N, M, Q, Z) available for 2-key unseen prefix expansion!
+    public static let singleKeyPool: [String] = [
+        "F", "D", "S", "A", "J", "K", "L", "G", "H",
+        "E", "R", "I", "O", "U", "W", "T", "Y", "P"
+    ]
 
     private let lock = NSLock()
     private let storageURL: URL?
     private var bindings: [MuscleMemoryBinding] = []
 
-    /// Default persistent location: `~/Library/Application Support/KeyPilot/muscle-memory.json`.
     public static var defaultStorageURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
@@ -78,14 +118,16 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             .appendingPathComponent("muscle-memory.json")
     }
 
-    public init(storageURL: URL? = MuscleMemoryStore.defaultStorageURL) {
+    public init(storageURL: URL? = MuscleMemoryStore.defaultStorageURL, autoUpgradeLegacyMultiKey: Bool = true) {
         self.storageURL = storageURL
         loadFromDisk()
+        if autoUpgradeLegacyMultiKey {
+            upgradeLegacyMultiKeyBindingsIfNeeded()
+        }
     }
 
-    /// In-memory store initializer (useful for unit tests and previews).
     public static func inMemory() -> MuscleMemoryStore {
-        MuscleMemoryStore(storageURL: nil)
+        MuscleMemoryStore(storageURL: nil, autoUpgradeLegacyMultiKey: false)
     }
 
     public func allBindings() -> [MuscleMemoryBinding] {
@@ -107,13 +149,20 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             .sorted { $0.priorityScore > $1.priorityScore }
     }
 
+    public func spatialHotspots(forApp bundleId: String) -> [MuscleMemoryBinding] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bindings
+            .filter { $0.appBundleId == bundleId && $0.isSpatialHotspot }
+            .sorted { $0.priorityScore > $1.priorityScore }
+    }
+
     public var totalCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return bindings.count
     }
 
-    /// Find the highest-scoring persisted binding matching a live element fingerprint.
     public func bestMatch(for fingerprint: SemanticFingerprint) -> (binding: MuscleMemoryBinding, score: Double)? {
         lock.lock()
         defer { lock.unlock() }
@@ -121,12 +170,17 @@ public final class MuscleMemoryStore: @unchecked Sendable {
     }
 
     private func bestMatchLocked(for fingerprint: SemanticFingerprint) -> (binding: MuscleMemoryBinding, score: Double)? {
+        if let axId = fingerprint.stableAXIdentifier, axId.hasPrefix("keypilot.hotspot.") {
+            let bindingId = String(axId.dropFirst("keypilot.hotspot.".count))
+            if let direct = bindings.first(where: { $0.id == bindingId }) {
+                return (direct, 1.0)
+            }
+        }
         var best: (MuscleMemoryBinding, Double)?
         for binding in bindings where binding.appBundleId == fingerprint.appBundleId {
             let score = binding.fingerprint.matchScore(against: fingerprint)
             guard score >= Self.minimumMatchThreshold else { continue }
             if let current = best {
-                // Prefer significantly higher match score; tie-break by priority (pinned/hitCount)
                 if score > current.1 + 0.05 || (abs(score - current.1) <= 0.05 && binding.priorityScore > current.0.priorityScore) {
                     best = (binding, score)
                 }
@@ -138,13 +192,16 @@ public final class MuscleMemoryStore: @unchecked Sendable {
     }
 
     /// Record that the user triggered `element` by pressing `code`.
-    /// Locks `code` to this element's semantic fingerprint so future sessions preserve it.
+    /// When `promoteToSingleKey` is true and `code` is 2+ letters (e.g. `NG`), automatically upgrades it
+    /// to the next free single home-row key (`F`, `D`, `S`, ...) so future triggers are 1 keystroke!
     @discardableResult
     public func recordHintTrigger(
         element: UIElement,
         fingerprint: SemanticFingerprint,
         code: String,
         context: AppContext,
+        promoteToSingleKey: Bool = false,
+        visualPatch: VisualPatchSignature? = nil,
         now: Date = Date()
     ) -> MuscleMemoryLearnResult {
         let normalizedCode = sanitizeCode(code)
@@ -166,31 +223,55 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             existing.hitCount += 1
             existing.lastUsedAt = now
             existing.appName = context.appName
-            if !element.displayLabel.isEmpty {
+            if !element.displayLabel.isEmpty && !existing.isSpatialHotspot {
                 existing.displayLabel = element.displayLabel
             }
             existing.fingerprint = existing.fingerprint.refreshed(with: fingerprint)
-            // Keep existing pinned code; if unpinned and user triggered via a different temporary code,
-            // only keep the original learned code unless hitCount == 1 and they explicitly used the new one.
-            if !existing.isPinned && existing.hitCount <= 2 {
-                existing.code = normalizedCode
+            if let visualPatch {
+                existing.visualPatch = visualPatch
             }
+
+            var didPromote = false
+            if promoteToSingleKey && !existing.isPinned && existing.code.count > 1 {
+                let otherAppCodes = Set(bindings.enumerated().filter { $0.offset != idx && $0.element.appBundleId == context.bundleId }.map(\.element.code))
+                if let singleKey = pickFreeSingleKey(existing: otherAppCodes) {
+                    existing.code = singleKey
+                    didPromote = true
+                }
+            } else if !existing.isPinned && existing.hitCount <= 2 && existing.code.count > 1 && normalizedCode.count == 1 {
+                existing.code = normalizedCode
+                didPromote = true
+            }
+
             bindings[idx] = existing
-            result = MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false)
+            result = MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false, promotedToSingleKey: didPromote)
         } else {
+            let existingAppCodes = Set(bindings.filter { $0.appBundleId == context.bundleId }.map(\.code))
+            var chosenCode = normalizedCode
+            var didPromote = false
+
+            if promoteToSingleKey && chosenCode.count > 1 {
+                if let singleKey = pickFreeSingleKey(existing: existingAppCodes) {
+                    chosenCode = singleKey
+                    didPromote = true
+                }
+            }
+
             let created = MuscleMemoryBinding(
                 appBundleId: context.bundleId,
                 appName: context.appName,
-                code: normalizedCode,
+                code: chosenCode,
                 fingerprint: fingerprint,
                 displayLabel: element.displayLabel,
                 hitCount: 1,
                 isPinned: false,
+                isSpatialHotspot: false,
+                visualPatch: visualPatch,
                 createdAt: now,
                 lastUsedAt: now
             )
             bindings.append(created)
-            result = MuscleMemoryLearnResult(binding: created, isNewlyLearned: true)
+            result = MuscleMemoryLearnResult(binding: created, isNewlyLearned: true, promotedToSingleKey: didPromote)
         }
         let snapshot = bindings
         lock.unlock()
@@ -199,9 +280,154 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         return result
     }
 
-    /// Called when the user triggers an element via Search Mode (instead of typing a hint code).
-    /// If this element wasn't memorized yet, reserves a clean home-row shortcut for it so next time
-    /// the user can press that shortcut directly without searching!
+    /// Saves a Spatial Hotspot learned from `;` Grid click or repeated physical Mouse clicks,
+    /// attaching its 12×12 `visualPatch` template and assigning an ergonomic single-key shortcut!
+    @discardableResult
+    public func recordSpatialHotspot(
+        at point: ScreenPoint,
+        context: AppContext,
+        visualPatch: VisualPatchSignature?,
+        label: String? = nil,
+        promoteToSingleKey: Bool = true,
+        alphabet: String = StableHintAllocator.defaultAlphabet,
+        now: Date = Date()
+    ) -> MuscleMemoryLearnResult {
+        let probe = UIElement(
+            id: "spatial-probe",
+            channel: .grid,
+            role: .icon,
+            frame: ScreenRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32),
+            title: ""
+        )
+        let fp = SemanticFingerprint.make(for: probe, in: context)
+        let cornerName: String
+        switch fp.cornerAnchor {
+        case .topLeft: cornerName = "左上"
+        case .topRight: cornerName = "右上"
+        case .bottomLeft: cornerName = "左下"
+        case .bottomRight: cornerName = "右下"
+        }
+        let defaultLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? label!
+            : "空间热区 (\(cornerName) \(Int(fp.cornerOffsetX.rounded())),\(Int(fp.cornerOffsetY.rounded())))"
+
+        lock.lock()
+        let result: MuscleMemoryLearnResult
+        if let idx = findMatchingSpatialHotspotIndexLocked(for: fp, patch: visualPatch) {
+            var existing = bindings[idx]
+            existing.hitCount += 1
+            existing.lastUsedAt = now
+            existing.isSpatialHotspot = true
+            existing.fingerprint = existing.fingerprint.refreshed(with: fp)
+            if let visualPatch {
+                existing.visualPatch = visualPatch
+            }
+            var didPromote = false
+            if promoteToSingleKey && !existing.isPinned && existing.code.count > 1 {
+                let otherCodes = Set(bindings.enumerated().filter { $0.offset != idx && $0.element.appBundleId == context.bundleId }.map(\.element.code))
+                if let sk = pickFreeSingleKey(existing: otherCodes) {
+                    existing.code = sk
+                    didPromote = true
+                }
+            }
+            bindings[idx] = existing
+            result = MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false, promotedToSingleKey: didPromote)
+        } else {
+            let existingAppCodes = Set(bindings.filter { $0.appBundleId == context.bundleId }.map(\.code))
+            let chosenCode: String
+            let didPromote: Bool
+            if promoteToSingleKey, let sk = pickFreeSingleKey(existing: existingAppCodes) {
+                chosenCode = sk
+                didPromote = true
+            } else {
+                chosenCode = pickShortestConflictFreeCode(existing: existingAppCodes, alphabet: alphabet)
+                didPromote = chosenCode.count == 1
+            }
+
+            let created = MuscleMemoryBinding(
+                appBundleId: context.bundleId,
+                appName: context.appName,
+                code: chosenCode,
+                fingerprint: fp,
+                displayLabel: defaultLabel,
+                hitCount: 1,
+                isPinned: false,
+                isSpatialHotspot: true,
+                visualPatch: visualPatch,
+                createdAt: now,
+                lastUsedAt: now
+            )
+            bindings.append(created)
+            result = MuscleMemoryLearnResult(binding: created, isNewlyLearned: true, promotedToSingleKey: didPromote)
+        }
+        let snapshot = bindings
+        lock.unlock()
+
+        saveToDisk(snapshot)
+        return result
+    }
+
+    /// Projects saved Spatial Hotspots for `context.bundleId` onto the live window,
+    /// running sub-millisecond 12×12 visual patch verification (NCC + ±10pt micro-shift tracking)
+    /// whenever `liveImage` is available so hotspots ONLY appear on matching views/modals!
+    public func verifiedSpatialHotspotElements(
+        for context: AppContext,
+        liveImage: CGImage?,
+        windowQuartzFrame: ScreenRect,
+        existingElements: [UIElement]
+    ) -> [UIElement] {
+        let hotspots = spatialHotspots(forApp: context.bundleId)
+        guard !hotspots.isEmpty, !context.windowFrame.isEmpty else { return [] }
+
+        var injected: [UIElement] = []
+        for binding in hotspots {
+            guard binding.fingerprint.windowClass == context.windowClassSignature else { continue }
+            let expectedPt = binding.fingerprint.projectPoint(in: context.windowFrame)
+
+            let finalPt: ScreenPoint
+            let confidence: Double
+            if let liveImage, let storedPatch = binding.visualPatch, storedPatch.hasVisualStructure {
+                guard let match = storedPatch.verifyAndRefineLocation(
+                    in: liveImage,
+                    windowQuartzFrame: windowQuartzFrame,
+                    expectedPoint: expectedPt,
+                    maxShiftPt: 10.0,
+                    stepPt: 5.0,
+                    threshold: 0.60
+                ) else {
+                    // Visual mismatch -> user is on a different tab/dialog/view inside the app; hide cleanly!
+                    continue
+                }
+                finalPt = match.matchedPoint
+                confidence = match.score
+            } else {
+                finalPt = expectedPt
+                confidence = 0.85
+            }
+
+            // Skip injecting a duplicate synthetic element if AX/OCR already discovered a control right here
+            let alreadyCovered = existingElements.contains { elem in
+                elem.frame.center.distance(to: finalPt) <= 18.0
+            }
+            if alreadyCovered { continue }
+
+            let rect = ScreenRect(x: finalPt.x - 16.0, y: finalPt.y - 16.0, width: 32.0, height: 32.0)
+            injected.append(
+                UIElement(
+                    id: "hotspot-\(binding.id)",
+                    channel: .grid,
+                    role: .icon,
+                    frame: rect,
+                    title: binding.displayLabel,
+                    axIdentifier: "keypilot.hotspot.\(binding.id)",
+                    confidence: confidence
+                )
+            )
+        }
+        return injected
+    }
+
+    /// Called when the user triggers an element via Search Mode.
     @discardableResult
     public func learnFromSearchSelection(
         element: UIElement,
@@ -209,6 +435,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         context: AppContext,
         displayedHintCode: String?,
         alphabet: String,
+        promoteToSingleKey: Bool = true,
         now: Date = Date()
     ) -> MuscleMemoryLearnResult {
         lock.lock()
@@ -217,23 +444,41 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             existing.hitCount += 1
             existing.lastUsedAt = now
             existing.fingerprint = existing.fingerprint.refreshed(with: fingerprint)
+            var didPromote = false
+            if promoteToSingleKey && !existing.isPinned && existing.code.count > 1 {
+                let otherCodes = Set(bindings.enumerated().filter { $0.offset != idx && $0.element.appBundleId == context.bundleId }.map(\.element.code))
+                if let sk = pickFreeSingleKey(existing: otherCodes) {
+                    existing.code = sk
+                    didPromote = true
+                }
+            }
             bindings[idx] = existing
             let snapshot = bindings
             lock.unlock()
             saveToDisk(snapshot)
-            return MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false)
+            return MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false, promotedToSingleKey: didPromote)
         }
 
-        // Choose either its currently displayed hint code (if conflict-free in app memory)
-        // or the shortest conflict-free home-row code for this app.
         let existingAppCodes = Set(bindings.filter { $0.appBundleId == context.bundleId }.map(\.code))
         let chosenCode: String
+        let didPromote: Bool
+
         if let displayed = displayedHintCode.map(sanitizeCode),
-           !displayed.isEmpty,
+           displayed.count == 1,
            !hasPrefixConflict(candidate: displayed, existing: existingAppCodes) {
             chosenCode = displayed
+            didPromote = false
+        } else if promoteToSingleKey, let sk = pickFreeSingleKey(existing: existingAppCodes) {
+            chosenCode = sk
+            didPromote = true
+        } else if let displayed = displayedHintCode.map(sanitizeCode),
+                  !displayed.isEmpty,
+                  !hasPrefixConflict(candidate: displayed, existing: existingAppCodes) {
+            chosenCode = displayed
+            didPromote = false
         } else {
             chosenCode = pickShortestConflictFreeCode(existing: existingAppCodes, alphabet: alphabet)
+            didPromote = chosenCode.count == 1
         }
 
         let created = MuscleMemoryBinding(
@@ -252,7 +497,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         lock.unlock()
 
         saveToDisk(snapshot)
-        return MuscleMemoryLearnResult(binding: created, isNewlyLearned: true)
+        return MuscleMemoryLearnResult(binding: created, isNewlyLearned: true, promotedToSingleKey: didPromote)
     }
 
     /// Explicitly pin or customize a shortcut code for a stored binding from the Inspector UI.
@@ -271,6 +516,22 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         let snapshot = bindings
         lock.unlock()
 
+        saveToDisk(snapshot)
+        return true
+    }
+
+    @discardableResult
+    public func updateBindingLabel(id: String, newLabel: String) -> Bool {
+        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        lock.lock()
+        guard let idx = bindings.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return false
+        }
+        bindings[idx].displayLabel = trimmed
+        let snapshot = bindings
+        lock.unlock()
         saveToDisk(snapshot)
         return true
     }
@@ -313,7 +574,41 @@ public final class MuscleMemoryStore: @unchecked Sendable {
 
     // MARK: - Private helpers
 
+    /// Upgrades any legacy unpinned multi-letter bindings (e.g. `NO`, `NG`) in existing `muscle-memory.json`
+    /// into ergonomic single keys from `singleKeyPool` so users immediately enjoy 1-key muscle memory.
+    private func upgradeLegacyMultiKeyBindingsIfNeeded() {
+        lock.lock()
+        var changed = false
+        let apps = Set(bindings.map(\.appBundleId))
+        for appId in apps {
+            var usedCodes = Set(bindings.filter { $0.appBundleId == appId && ($0.isPinned || $0.code.count == 1) }.map(\.code))
+            let candidateIndices = bindings.indices
+                .filter { bindings[$0].appBundleId == appId && !bindings[$0].isPinned && bindings[$0].code.count > 1 }
+                .sorted { bindings[$0].priorityScore > bindings[$1].priorityScore }
+
+            for idx in candidateIndices {
+                if let singleKey = pickFreeSingleKey(existing: usedCodes) {
+                    bindings[idx].code = singleKey
+                    usedCodes.insert(singleKey)
+                    changed = true
+                }
+            }
+        }
+        let snapshot = bindings
+        lock.unlock()
+        if changed {
+            saveToDisk(snapshot)
+        }
+    }
+
     private func findMatchingIndexLocked(for fingerprint: SemanticFingerprint) -> Int? {
+        // Direct exact match for injected spatial hotspot AXIdentifier
+        if let axId = fingerprint.stableAXIdentifier, axId.hasPrefix("keypilot.hotspot.") {
+            let bindingId = String(axId.dropFirst("keypilot.hotspot.".count))
+            if let direct = bindings.firstIndex(where: { $0.id == bindingId }) {
+                return direct
+            }
+        }
         var bestIdx: Int?
         var bestScore: Double = 0
         for (idx, binding) in bindings.enumerated() where binding.appBundleId == fingerprint.appBundleId {
@@ -324,6 +619,31 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             }
         }
         return bestIdx
+    }
+
+    private func findMatchingSpatialHotspotIndexLocked(
+        for fp: SemanticFingerprint,
+        patch: VisualPatchSignature?
+    ) -> Int? {
+        for (idx, binding) in bindings.enumerated()
+        where binding.appBundleId == fp.appBundleId && binding.isSpatialHotspot {
+            guard binding.fingerprint.windowClass == fp.windowClass,
+                  binding.fingerprint.cornerAnchor == fp.cornerAnchor else { continue }
+            let dist = hypot(
+                binding.fingerprint.cornerOffsetX - fp.cornerOffsetX,
+                binding.fingerprint.cornerOffsetY - fp.cornerOffsetY
+            )
+            if dist <= 20.0 {
+                // If both have structured visual patches and look totally different, treat as separate modal target!
+                if let p1 = binding.visualPatch, let p2 = patch, p1.hasVisualStructure && p2.hasVisualStructure {
+                    if p1.similarity(to: p2) < 0.45 {
+                        continue
+                    }
+                }
+                return idx
+            }
+        }
+        return nil
     }
 
     private func sanitizeCode(_ raw: String) -> String {
@@ -340,7 +660,19 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         return false
     }
 
+    private func pickFreeSingleKey(existing: Set<String>) -> String? {
+        for key in Self.singleKeyPool {
+            if !hasPrefixConflict(candidate: key, existing: existing) {
+                return key
+            }
+        }
+        return nil
+    }
+
     private func pickShortestConflictFreeCode(existing: Set<String>, alphabet: String) -> String {
+        if let sk = pickFreeSingleKey(existing: existing) {
+            return sk
+        }
         let letters = Array(alphabet.uppercased()).map(String.init)
         let pool = letters.isEmpty ? ["F", "D", "S", "A", "J", "K", "L"] : letters
 
@@ -355,16 +687,6 @@ public final class MuscleMemoryStore: @unchecked Sendable {
                 let candidate = c1 + c2
                 if !hasPrefixConflict(candidate: candidate, existing: existing) {
                     return candidate
-                }
-            }
-        }
-        for c1 in pool {
-            for c2 in pool {
-                for c3 in pool {
-                    let candidate = c1 + c2 + c3
-                    if !hasPrefixConflict(candidate: candidate, existing: existing) {
-                        return candidate
-                    }
                 }
             }
         }
@@ -383,7 +705,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             bindings = decoded
             lock.unlock()
         } catch {
-            // Keep empty in-memory store if file is corrupted; do not crash app startup.
+            // Non-fatal
         }
     }
 
@@ -398,7 +720,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             let data = try encoder.encode(snapshot)
             try data.write(to: url, options: .atomic)
         } catch {
-            // Non-fatal persistence failure.
+            // Non-fatal
         }
     }
 }

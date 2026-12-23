@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import KeyPilotCore
@@ -248,6 +249,126 @@ struct MuscleMemoryTests {
         let hints = allocator.allocate(elements: [elem], context: ctx, memoryStore: store2)
         #expect(hints.first?.code == "S")
         #expect(hints.first?.isFromMuscleMemory == true)
+    }
+
+    @Test("Two-letter triggers auto-promote to ergonomic single keys while existing single keys stay unchanged")
+    func singleKeyAutoPromotionPreservesExistingSingleKeys() {
+        let store = MuscleMemoryStore.inMemory()
+        let ctx = makeContext()
+
+        // 1. Trigger an element that originally had a 1-key code "K" -> MUST stay "K"!
+        let tabA = UIElement(id: "tA", channel: .ocr, role: .button, frame: ScreenRect(x: 300, y: 40, width: 60, height: 22), title: "电脑")
+        let resA = store.recordHintTrigger(
+            element: tabA,
+            fingerprint: SemanticFingerprint.make(for: tabA, in: ctx),
+            code: "K",
+            context: ctx,
+            promoteToSingleKey: true
+        )
+        #expect(resA.binding.code == "K")
+        #expect(!resA.promotedToSingleKey)
+
+        // 2. Trigger an element that originally had a 2-key code "NG" -> MUST promote to single key "F"!
+        let tabB = UIElement(id: "tB", channel: .ocr, role: .button, frame: ScreenRect(x: 420, y: 40, width: 90, height: 22), title: "treesheet")
+        let resB = store.recordHintTrigger(
+            element: tabB,
+            fingerprint: SemanticFingerprint.make(for: tabB, in: ctx),
+            code: "NG",
+            context: ctx,
+            promoteToSingleKey: true
+        )
+        #expect(resB.binding.code == "F")
+        #expect(resB.promotedToSingleKey)
+
+        // 3. Trigger another 2-key element "MT" -> promotes to next free single key "D" (not colliding with K or F)!
+        let tabC = UIElement(id: "tC", channel: .ocr, role: .button, frame: ScreenRect(x: 560, y: 40, width: 90, height: 22), title: "skydive")
+        let resC = store.recordHintTrigger(
+            element: tabC,
+            fingerprint: SemanticFingerprint.make(for: tabC, in: ctx),
+            code: "MT",
+            context: ctx,
+            promoteToSingleKey: true
+        )
+        #expect(resC.binding.code == "D")
+        #expect(resC.promotedToSingleKey)
+    }
+
+    @Test("VisualPatchSignature verifies matching icons across brightness shifts & rejects different views")
+    func visualPatchVerificationAndSpatialHotspotInjection() throws {
+        // Synthesize a 200x200 dark window image with a crisp bright '+' icon at (160, 40)
+        func makeSyntheticWindow(drawPlusAt: CGPoint?, brightnessOffset: UInt8 = 0) -> CGImage {
+            let w = 200, h = 200
+            var pixels = [UInt8](repeating: 20 &+ brightnessOffset, count: w * h)
+            if let pt = drawPlusAt {
+                let cx = Int(pt.x), cy = Int(pt.y)
+                for dx in -8...8 {
+                    for dy in -1...1 {
+                        let x = cx + dx, y = cy + dy
+                        if x >= 0, x < w, y >= 0, y < h { pixels[y * w + x] = UInt8(min(255, 210 + Int(brightnessOffset))) }
+                    }
+                }
+                for dy in -8...8 {
+                    for dx in -1...1 {
+                        let x = cx + dx, y = cy + dy
+                        if x >= 0, x < w, y >= 0, y < h { pixels[y * w + x] = UInt8(min(255, 210 + Int(brightnessOffset))) }
+                    }
+                }
+            }
+            let cs = CGColorSpaceCreateDeviceGray()
+            let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            return ctx.makeImage()!
+        }
+
+        let winRect = ScreenRect(x: 100, y: 100, width: 200, height: 200)
+        let appCtx = makeContext(bundleId: "com.herdr.test", windowFrame: winRect)
+        let plusScreenPt = ScreenPoint(x: 260, y: 140) // local (160, 40)
+
+        let imgWithPlus = makeSyntheticWindow(drawPlusAt: CGPoint(x: 160, y: 40))
+        let storedPatch = try #require(VisualPatchSignature.extract(from: imgWithPlus, windowQuartzFrame: winRect, at: plusScreenPt))
+        #expect(storedPatch.hasVisualStructure)
+
+        let store = MuscleMemoryStore.inMemory()
+        let learned = store.recordSpatialHotspot(at: plusScreenPt, context: appCtx, visualPatch: storedPatch, label: "新建标签 +")
+        #expect(learned.binding.code == "F")
+        #expect(learned.binding.isSpatialHotspot)
+
+        // 1. Live view WITH '+' slightly brighter and shifted +5pt right -> VERIFIED and auto-tracked!
+        let imgShifted = makeSyntheticWindow(drawPlusAt: CGPoint(x: 165, y: 40), brightnessOffset: 15)
+        let injectedMatch = store.verifiedSpatialHotspotElements(for: appCtx, liveImage: imgShifted, windowQuartzFrame: winRect, existingElements: [])
+        #expect(injectedMatch.count == 1)
+        #expect(abs(injectedMatch[0].frame.center.x - 265.0) <= 2.0)
+
+        // 2. Live view switched to a DIFFERENT modal/blank page WITHOUT '+' -> HIDDEN (zero ghost badge)!
+        let imgDifferentPage = makeSyntheticWindow(drawPlusAt: nil)
+        let injectedHidden = store.verifiedSpatialHotspotElements(for: appCtx, liveImage: imgDifferentPage, windowQuartzFrame: winRect, existingElements: [])
+        #expect(injectedHidden.isEmpty)
+    }
+
+    @Test("PassiveMouseHotspotLearner ignores blank background and promotes repeated icon clicks")
+    func passiveMouseHotspotLearnerGuardsBlankClicks() {
+        let learner = PassiveMouseHotspotLearner(promotionThreshold: 2, clusterRadiusPt: 18.0)
+        let ctx = makeContext()
+        let pt = ScreenPoint(x: 1050, y: 120)
+
+        // Blank uniform background -> NEVER promoted even after 3 clicks
+        let blankPatch = VisualPatchSignature.fromLuminanceSamples([UInt8](repeating: 24, count: 144))!
+        #expect(!blankPatch.hasVisualStructure)
+        #expect(learner.observeClick(at: pt, in: ctx, patch: blankPatch) == nil)
+        #expect(learner.observeClick(at: pt, in: ctx, patch: blankPatch) == nil)
+        #expect(learner.observeClick(at: pt, in: ctx, patch: blankPatch) == nil)
+
+        // Real icon patch -> 1st click records cluster, 2nd click within 18pt promotes!
+        var iconSamples = [UInt8](repeating: 20, count: 144)
+        for i in 0..<12 {
+            iconSamples[6 * 12 + i] = 220
+            iconSamples[i * 12 + 6] = 220
+        }
+        let iconPatch = VisualPatchSignature.fromLuminanceSamples(iconSamples)!
+        #expect(iconPatch.hasVisualStructure)
+        #expect(learner.observeClick(at: pt, in: ctx, patch: iconPatch) == nil)
+        let promoted = learner.observeClick(at: ScreenPoint(x: 1054, y: 122), in: ctx, patch: iconPatch)
+        #expect(promoted != nil)
+        #expect(promoted?.clickCount == 2)
     }
 
     private func assertPrefixFree(_ hints: [AssignedHint]) {

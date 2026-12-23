@@ -210,6 +210,31 @@ public struct SemanticFingerprint: Codable, Equatable, Hashable, Sendable {
         return 0.0
     }
 
+    /// Projects this fingerprint's corner-anchored coordinate back into a live `windowFrame`.
+    /// Survives window moving and resizing across displays cleanly.
+    public func projectPoint(in windowFrame: ScreenRect) -> ScreenPoint {
+        guard !windowFrame.isEmpty else { return ScreenPoint(x: 0, y: 0) }
+        let rawX: Double
+        let rawY: Double
+        switch cornerAnchor {
+        case .topLeft:
+            rawX = windowFrame.minX + cornerOffsetX
+            rawY = windowFrame.minY + cornerOffsetY
+        case .topRight:
+            rawX = windowFrame.maxX - cornerOffsetX
+            rawY = windowFrame.minY + cornerOffsetY
+        case .bottomLeft:
+            rawX = windowFrame.minX + cornerOffsetX
+            rawY = windowFrame.maxY - cornerOffsetY
+        case .bottomRight:
+            rawX = windowFrame.maxX - cornerOffsetX
+            rawY = windowFrame.maxY - cornerOffsetY
+        }
+        let clampedX = min(windowFrame.maxX - 4.0, max(windowFrame.minX + 4.0, rawX))
+        let clampedY = min(windowFrame.maxY - 4.0, max(windowFrame.minY + 4.0, rawY))
+        return ScreenPoint(x: clampedX, y: clampedY)
+    }
+
     /// Blend stored spatial coordinates gently toward the latest live coordinates so gradual UI drift stays tracked.
     public func refreshed(with live: SemanticFingerprint) -> SemanticFingerprint {
         let alpha = 0.35

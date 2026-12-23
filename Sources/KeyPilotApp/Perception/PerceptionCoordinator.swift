@@ -8,6 +8,8 @@ final class PerceptionCoordinator: @unchecked Sendable {
     private struct CachedWindowEntry {
         var snapshot: FusedPerceptionSnapshot
         var chromeHash: UInt64
+        var lastCapturedImage: CGImage?
+        var lastCapturedQuartzFrame: ScreenRect?
         var lastVerifiedAt: Date
         var lastAccessedAt: Date
     }
@@ -77,6 +79,56 @@ final class PerceptionCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Returns the most recent cached window image for instant (<1ms) visual patch verification of spatial hotspots.
+    func latestCapturedFrame(for context: AppContext) -> (image: CGImage, quartzFrame: ScreenRect)? {
+        let key = windowCacheKey(for: context)
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = windowCache[key],
+           let img = entry.lastCapturedImage,
+           let frame = entry.lastCapturedQuartzFrame {
+            return (img, frame)
+        }
+        return nil
+    }
+
+    /// Returns cached interactive elements for `context` without scanning (used by passive mouse observer to avoid duplicating AX/OCR controls).
+    func cachedInteractiveElements(for context: AppContext) -> [UIElement] {
+        let key = windowCacheKey(for: context)
+        lock.lock()
+        defer { lock.unlock() }
+        return windowCache[key]?.snapshot.interactiveElements ?? []
+    }
+
+    /// Captures or reuses a window frame to extract a 12×12 `VisualPatchSignature` around `point`.
+    func extractVisualPatch(at point: ScreenPoint, context: AppContext, preferFreshCapture: Bool = false) async -> VisualPatchSignature? {
+        if !preferFreshCapture, let cached = latestCapturedFrame(for: context) {
+            if let patch = VisualPatchSignature.extract(
+                from: cached.image,
+                windowQuartzFrame: cached.quartzFrame,
+                at: point
+            ) {
+                return patch
+            }
+        }
+        guard let frame = await captureService.captureActiveWindow(for: context) else {
+            return nil
+        }
+        let key = windowCacheKey(for: context)
+        lock.lock()
+        if var entry = windowCache[key] {
+            entry.lastCapturedImage = frame.image
+            entry.lastCapturedQuartzFrame = frame.quartzFrame
+            windowCache[key] = entry
+        }
+        lock.unlock()
+        return VisualPatchSignature.extract(
+            from: frame.image,
+            windowQuartzFrame: frame.quartzFrame,
+            at: point
+        )
+    }
+
     /// Called on Right-Command keyDown (before release!) to silently top-up cache if needed.
     func hintUpcomingActivation() {
         Task.detached(priority: .high) { [weak self] in
@@ -137,7 +189,7 @@ final class PerceptionCoordinator: @unchecked Sendable {
             menuItems: cachedMenus
         )
         lastLookupLatencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        storeCache(snapshot: initial, chromeHash: 0, key: key)
+        storeCache(snapshot: initial, chromeHash: 0, image: nil, imageFrame: nil, key: key)
 
         // Kick off progressive Chrome Vision enrichment (Top tabs stream first!) + lazy menu bar indexing
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -236,7 +288,13 @@ final class PerceptionCoordinator: @unchecked Sendable {
             visionIconElements: iconElements,
             menuItems: menus
         )
-        storeCache(snapshot: fused, chromeHash: chromeHash, key: key)
+        storeCache(
+            snapshot: fused,
+            chromeHash: chromeHash,
+            image: capturedFrame?.image,
+            imageFrame: capturedFrame?.quartzFrame,
+            key: key
+        )
     }
 
     // MARK: - Private helpers
@@ -255,8 +313,10 @@ final class PerceptionCoordinator: @unchecked Sendable {
         var ocrElements: [UIElement] = []
         var iconElements: [UIElement] = []
         var chromeHash: UInt64 = 0
+        var captured: CapturedScreenFrame?
 
         if settings.enableHybridVision, let f = await captureService.captureActiveWindow(for: context) {
+            captured = f
             chromeHash = computeChromeBorderHash(f.image)
             ocrElements = ocrScanner.scanChrome(frame: f) { [weak self] topBarOCR in
                 guard let self, let onPartial else { return }
@@ -279,7 +339,13 @@ final class PerceptionCoordinator: @unchecked Sendable {
             visionIconElements: iconElements,
             menuItems: existingMenus
         )
-        storeCache(snapshot: fused, chromeHash: chromeHash, key: windowCacheKey(for: context))
+        storeCache(
+            snapshot: fused,
+            chromeHash: chromeHash,
+            image: captured?.image,
+            imageFrame: captured?.quartzFrame,
+            key: windowCacheKey(for: context)
+        )
         return fused
     }
 
@@ -390,16 +456,24 @@ final class PerceptionCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func storeCache(snapshot: FusedPerceptionSnapshot, chromeHash: UInt64, key: String) {
+    private func storeCache(
+        snapshot: FusedPerceptionSnapshot,
+        chromeHash: UInt64,
+        image: CGImage?,
+        imageFrame: ScreenRect?,
+        key: String
+    ) {
         lock.lock()
         let now = Date()
+        let prev = windowCache[key]
         windowCache[key] = CachedWindowEntry(
             snapshot: snapshot,
-            chromeHash: chromeHash != 0 ? chromeHash : (windowCache[key]?.chromeHash ?? 0),
+            chromeHash: chromeHash != 0 ? chromeHash : (prev?.chromeHash ?? 0),
+            lastCapturedImage: image ?? prev?.lastCapturedImage,
+            lastCapturedQuartzFrame: imageFrame ?? prev?.lastCapturedQuartzFrame,
             lastVerifiedAt: now,
             lastAccessedAt: now
         )
-        // Evict least-recently-used window if > maxCachedWindows
         if windowCache.count > maxCachedWindows {
             if let oldest = windowCache.min(by: { $0.value.lastAccessedAt < $1.value.lastAccessedAt })?.key {
                 windowCache.removeValue(forKey: oldest)

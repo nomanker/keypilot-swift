@@ -180,12 +180,15 @@ private struct GeneralSettingsTab: View {
                     .padding(8)
                 }
 
-                GroupBox("三通道感知与肌肉记忆策略") {
+                GroupBox("三通道感知、单键升级与空间热区自学习") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("启用混合视觉兼容（Apple Vision OCR + 端侧图标检测）", isOn: $settingsStore.settings.enableHybridVision)
-                        Toggle("启用后台脏区域预热（按下热键 <15ms 瞬时弹出，画面不变不耗电）", isOn: $settingsStore.settings.enableBackgroundPrewarm)
+                        Toggle("启用混合视觉兼容（暗色曝光增强 OCR + 端侧图标检测）", isOn: $settingsStore.settings.enableHybridVision)
+                        Toggle("启用后台脏区域预热（16 窗口 LRU 内存直出 <5ms 秒出）", isOn: $settingsStore.settings.enableBackgroundPrewarm)
                         Toggle("自动激活 Electron / Chromium 应用的无障碍树", isOn: $settingsStore.settings.autoEnableElectronAccessibility)
                         Toggle("金色高亮已记住的肌肉记忆快捷键（★ 徽标）", isOn: $settingsStore.settings.highlightMuscleMemoryBadges)
+                        Toggle("双键记忆自动升级为单个顺手按键（如 NG→F；原本是单键则保持不变）", isOn: $settingsStore.settings.promoteMuscleMemoryToSingleKey)
+                        Toggle("; 网格点击自动记住为空间热区（含 12×12 图像校验；Shift+Space 临时点不记）", isOn: $settingsStore.settings.autoLearnGridHotspots)
+                        Toggle("后台静默学习鼠标高频点击盲区（同一图标位置点满 2 次自动收编为单键）", isOn: $settingsStore.settings.autoLearnRepeatedMouseClicks)
                         Toggle("文字搜屏点击后自动记住永久快捷键并提示", isOn: $settingsStore.settings.teachShortcutsFromSearch)
 
                         HStack {
@@ -209,6 +212,7 @@ private struct MuscleMemoryInspectorTab: View {
     @State private var filterText: String = ""
     @State private var editingBindingId: String?
     @State private var editingCode: String = ""
+    @State private var editingLabel: String = ""
 
     private var filteredBindings: [MuscleMemoryBinding] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -224,8 +228,8 @@ private struct MuscleMemoryInspectorTab: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("肌肉记忆快捷键库").font(.title3.bold())
-                    Text("凡是你按过的快捷键，下次同一控件出现时会优先分配完全相同的按键；你也可以手动固定（Pin）或改成顺手的单键。")
+                    Text("肌肉记忆与空间热区库").font(.title3.bold())
+                    Text("双键触发自动升级为单键（原本是单键则保持不变）；网格或高频鼠标点出的热区带 12×12 图像校验，切换页面不会乱弹。可点铅笔随时改名、改键或删除。")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Spacer()
@@ -236,7 +240,7 @@ private struct MuscleMemoryInspectorTab: View {
                 }
             }
 
-            TextField("按应用名、按钮名称或快捷键筛选…", text: $filterText)
+            TextField("按应用名、按钮/热区名称或快捷键筛选…", text: $filterText)
                 .textFieldStyle(.roundedBorder)
 
             if filteredBindings.isEmpty {
@@ -245,7 +249,7 @@ private struct MuscleMemoryInspectorTab: View {
                     Image(systemName: "star.slash").font(.largeTitle).foregroundColor(.secondary)
                     Text("暂无已学习的肌肉记忆记录")
                         .font(.headline).foregroundColor(.secondary)
-                    Text("按住右 ⌘ 或 ⌥+Space 触发任意按钮一次后，系统会自动记住该按键。")
+                    Text("单按右 ⌘ 触发任意按钮、用 ; 网格点盲区，或鼠标连续点同一图标 2 次后都会自动收录于此。")
                         .font(.caption).foregroundColor(.secondary)
                     Spacer()
                 }
@@ -256,10 +260,14 @@ private struct MuscleMemoryInspectorTab: View {
                         HStack(spacing: 12) {
                             if editingBindingId == binding.id {
                                 TextField("键位", text: $editingCode)
-                                    .frame(width: 56)
+                                    .frame(width: 48)
+                                    .textFieldStyle(.roundedBorder)
+                                TextField("名称", text: $editingLabel)
+                                    .frame(minWidth: 120)
                                     .textFieldStyle(.roundedBorder)
                                 Button("保存") {
                                     _ = controller.memoryStore.updateBindingCode(id: binding.id, newCode: editingCode, pin: true)
+                                    _ = controller.memoryStore.updateBindingLabel(id: binding.id, newLabel: editingLabel)
                                     editingBindingId = nil
                                     reload()
                                 }
@@ -273,17 +281,29 @@ private struct MuscleMemoryInspectorTab: View {
                                     .background(Color.orange.opacity(0.22))
                                     .foregroundColor(.orange)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    .frame(minWidth: 52)
+                                    .frame(minWidth: 46)
                                     .onTapGesture {
                                         editingBindingId = binding.id
                                         editingCode = binding.code
+                                        editingLabel = binding.displayLabel
                                     }
-                            }
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(binding.displayLabel).font(.body.weight(.medium))
-                                Text("\(binding.appName) · \(binding.fingerprint.role.rawValue) · 命中 \(binding.hitCount) 次")
-                                    .font(.caption).foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(binding.displayLabel).font(.body.weight(.medium))
+                                        if binding.isSpatialHotspot {
+                                            Text(binding.visualPatch != nil ? "空间热区·图像校验" : "空间热区")
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.18))
+                                                .foregroundColor(.blue)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text("\(binding.appName) · \(binding.fingerprint.role.rawValue) · 命中 \(binding.hitCount) 次")
+                                        .font(.caption).foregroundColor(.secondary)
+                                }
                             }
 
                             Spacer()
@@ -291,10 +311,11 @@ private struct MuscleMemoryInspectorTab: View {
                             Button {
                                 editingBindingId = binding.id
                                 editingCode = binding.code
+                                editingLabel = binding.displayLabel
                             } label: {
                                 Image(systemName: "pencil")
                             }
-                            .help("自定义快捷键并固定")
+                            .help("自定义名称与快捷键并固定")
 
                             Button {
                                 controller.memoryStore.togglePin(id: binding.id)

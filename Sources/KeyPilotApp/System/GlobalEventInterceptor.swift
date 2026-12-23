@@ -55,6 +55,8 @@ final class GlobalEventInterceptor: @unchecked Sendable {
     var onToggleShortcut: (() -> Void)?
     var onActiveKeyDown: ((InterceptedKeyEvent) -> Void)?
     var onOutsideMouseDown: (() -> Void)?
+    /// Non-blocking passive observer of physical left mouse clicks while KeyPilot is idle (for hotspot auto-learning).
+    var onPassiveMouseClick: ((ScreenPoint) -> Void)?
 
     func configure(triggerMode: TriggerMode) {
         lock.lock()
@@ -182,6 +184,12 @@ final class GlobalEventInterceptor: @unchecked Sendable {
                 // RightCmd+Click should open links normally and cancel tap trigger
                 DispatchQueue.main.async { [weak self] in
                     self?.onOtherKeyDuringArming?()
+                }
+            } else if !isActive && type == .leftMouseDown {
+                // Observe physical mouse clicks passively without blocking or delaying the OS click!
+                let pt = ScreenPoint(event.location)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPassiveMouseClick?(pt)
                 }
             } else if isActive {
                 let loc = event.location

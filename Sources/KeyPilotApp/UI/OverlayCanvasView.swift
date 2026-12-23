@@ -468,7 +468,7 @@ final class OverlayCanvasView: NSView {
             }
             switch state.mode {
             case .grid:
-                label += " · QWE/ASD/ZXC"
+                label += " · QWE/ASD/ZXC · Space记住"
             case .pickDrop:
                 label += " · 选起终点"
             case .textCopy:

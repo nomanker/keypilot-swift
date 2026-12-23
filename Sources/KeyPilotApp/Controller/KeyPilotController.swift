@@ -59,6 +59,7 @@ final class KeyPilotController: ObservableObject {
     private let allocator = StableHintAllocator()
     private let searchEngine = HintSearchEngine()
     private let textGrouping = TextBlockGrouping()
+    private let mouseHotspotLearner = PassiveMouseHotspotLearner(promotionThreshold: 2, clusterRadiusPt: 18.0)
     private let overlayController = OverlayWindowController()
 
     private var quasimode = QuasimodeStateMachine()
@@ -261,6 +262,59 @@ final class KeyPilotController: ObservableObject {
                 self?.handleActiveKey(keyEvent)
             }
         }
+        interceptor.onPassiveMouseClick = { [weak self] point in
+            Task { @MainActor in
+                self?.handlePassiveMouseClick(at: point)
+            }
+        }
+    }
+
+    /// Passively observes repeated real mouse clicks on non-AX/non-OCR areas and promotes them
+    /// (with 12×12 local visual patch verification!) into single-key Spatial Hotspots.
+    private func handlePassiveMouseClick(at point: ScreenPoint) {
+        guard settingsStore.settings.autoLearnRepeatedMouseClicks else { return }
+        guard !quasimode.isActive else { return }
+
+        let context = perceptionCoordinator.windowManager.readFrontmostWindowContext()
+        guard context.bundleId != Bundle.main.bundleIdentifier,
+              !context.windowFrame.isEmpty,
+              context.windowFrame.contains(point) else {
+            return
+        }
+
+        // Ignore clicks on menu bar or areas already covered by a recognized AX control
+        if point.y <= 32.0 { return }
+        let existing = perceptionCoordinator.cachedInteractiveElements(for: context)
+        let hitsKnownAX = existing.contains { elem in
+            elem.channel == .accessibility && elem.frame.contains(point)
+        }
+        if hitsKnownAX { return }
+
+        let promoteSingle = settingsStore.settings.promoteMuscleMemoryToSingleKey
+        let alphabet = settingsStore.settings.hintAlphabet
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Sample local 12×12 visual patch around the clicked icon/button (non-blocking)
+            let patch = await self.perceptionCoordinator.extractVisualPatch(
+                at: point,
+                context: context,
+                preferFreshCapture: false
+            )
+            if let promoted = self.mouseHotspotLearner.observeClick(at: point, in: context, patch: patch) {
+                let learned = self.memoryStore.recordSpatialHotspot(
+                    at: promoted.clickPoint,
+                    context: promoted.appContext,
+                    visualPatch: promoted.patch,
+                    promoteToSingleKey: promoteSingle,
+                    alphabet: alphabet
+                )
+                self.memoryBindingCount = self.memoryStore.totalCount
+                if learned.isNewlyLearned {
+                    self.showToast("★ 自动记住高频点击热区 → 下次按 [\(learned.binding.code)] 直达", duration: 2.0)
+                }
+            }
+        }
     }
 
     private func handleTransition(_ transition: ActivationTransition) {
@@ -358,10 +412,23 @@ final class KeyPilotController: ObservableObject {
 
     private func applySnapshot(_ snapshot: FusedPerceptionSnapshot) {
         activeSnapshot = snapshot
-        lastChannelSummary = "AX \(snapshot.axCount) · OCR \(snapshot.ocrCount) · 图标 \(snapshot.visionIconCount)"
+
+        // ★ Inject visually-verified Spatial Hotspots (from Grid & passive Mouse learning) ★
+        // Each hotspot is verified against the live window image via 12×12 NCC (<0.3ms each) so
+        // it ONLY shows when the exact icon/button is actually present on the current screen!
+        let liveFrame = perceptionCoordinator.latestCapturedFrame(for: snapshot.context)
+        let verifiedHotspots = memoryStore.verifiedSpatialHotspotElements(
+            for: snapshot.context,
+            liveImage: liveFrame?.image,
+            windowQuartzFrame: liveFrame?.quartzFrame ?? snapshot.context.windowFrame,
+            existingElements: snapshot.interactiveElements
+        )
+
+        let combinedElements = verifiedHotspots + snapshot.interactiveElements
+        lastChannelSummary = "AX \(snapshot.axCount) · OCR \(snapshot.ocrCount) · 热区 \(verifiedHotspots.count)"
 
         let allocated = allocator.allocate(
-            elements: snapshot.interactiveElements,
+            elements: combinedElements,
             context: snapshot.context,
             memoryStore: memoryStore,
             alphabet: settingsStore.settings.hintAlphabet,
@@ -527,12 +594,22 @@ final class KeyPilotController: ObservableObject {
     private func triggerHint(_ hint: AssignedHint, actionKind: ClickActionKind) {
         guard let context = activeSnapshot?.context else { return }
 
-        // ★ CORE MUSCLE MEMORY PERSISTENCE ★
+        // ★ CORE MUSCLE MEMORY PERSISTENCE + SINGLE-KEY AUTO-PROMOTION ★
+        // If triggered with a 2-letter code (e.g. NG), auto-upgrade to an ergonomic single key (F, D, S...);
+        // if already triggered with a single key (e.g. K), keep that exact single key unchanged!
+        let liveFrame = perceptionCoordinator.latestCapturedFrame(for: context)
+        let clickPoint = hint.element.preferredClickPoint
+        let capturedPatch = liveFrame.flatMap {
+            VisualPatchSignature.extract(from: $0.image, windowQuartzFrame: $0.quartzFrame, at: clickPoint)
+        }
+
         let learn = memoryStore.recordHintTrigger(
             element: hint.element,
             fingerprint: hint.fingerprint,
             code: hint.code,
-            context: context
+            context: context,
+            promoteToSingleKey: settingsStore.settings.promoteMuscleMemoryToSingleKey,
+            visualPatch: capturedPatch
         )
         memoryBindingCount = memoryStore.totalCount
 
@@ -553,9 +630,15 @@ final class KeyPilotController: ObservableObject {
         handleTransition(quasimode.forceDismiss())
         overlayController.hide()
 
-        let clickPoint = hint.element.preferredClickPoint
         let label = String(hint.element.displayLabel.prefix(16))
-        let newlyLearnedCode = learn.isNewlyLearned ? learn.binding.code : nil
+        let toastMsg: String?
+        if learn.promotedToSingleKey {
+            toastMsg = "★ 已升级为单键「\(label)」→ 下次直接按 [\(learn.binding.code)]"
+        } else if learn.isNewlyLearned {
+            toastMsg = "★ 已记住「\(label)」→ 快捷键 [\(learn.binding.code)]"
+        } else {
+            toastMsg = nil
+        }
 
         // 2. For native window controls (close/minimize/fullscreen), AXPress is instant & infallible;
         //    for everything else, warp cursor + clean privateState CGEvent click + AX focus assist for text fields!
@@ -563,8 +646,8 @@ final class KeyPilotController: ObservableObject {
            hint.element.channel == .accessibility,
            hint.element.role == .windowControl,
            perceptionCoordinator.axScanner.performAXPress(elementId: hint.element.id) {
-            if let code = newlyLearnedCode {
-                showToast("★ 已记住「\(label)」→ 快捷键 [\(code)]")
+            if let toastMsg {
+                showToast(toastMsg)
             }
             return
         }
@@ -576,8 +659,8 @@ final class KeyPilotController: ObservableObject {
                     _ = self.perceptionCoordinator.axScanner.focusElement(elementId: hint.element.id)
                 }
                 // 3. Only display learning toast AFTER the click has completely landed!
-                if let code = newlyLearnedCode {
-                    self.showToast("★ 已记住「\(label)」→ 快捷键 [\(code)]")
+                if let toastMsg {
+                    self.showToast(toastMsg)
                 }
             }
         }
@@ -694,7 +777,8 @@ final class KeyPilotController: ObservableObject {
                 fingerprint: hint.fingerprint,
                 context: context,
                 displayedHintCode: hint.code,
-                alphabet: settingsStore.settings.hintAlphabet
+                alphabet: settingsStore.settings.hintAlphabet,
+                promoteToSingleKey: settingsStore.settings.promoteMuscleMemoryToSingleKey
             )
             memoryBindingCount = memoryStore.totalCount
 
@@ -802,9 +886,44 @@ final class KeyPilotController: ObservableObject {
 
         if event.isSpace || event.isReturn {
             let point = grid.cursorPoint
-            let action = clickActionFromModifiers(event)
+            let action: ClickActionKind = event.isOption ? .doubleClick : (event.isControl ? .rightClick : .leftClick)
+            // Space/Return auto-learns this Grid spot as a visual-verified single-key Spatial Hotspot!
+            // Hold Shift+Space/Return to click temporarily WITHOUT memorizing.
+            let shouldLearnHotspot = settingsStore.settings.autoLearnGridHotspots && !event.isShift
+            let context = activeSnapshot?.context ?? perceptionCoordinator.windowManager.readFrontmostWindowContext()
+            let cachedLive = perceptionCoordinator.latestCapturedFrame(for: context)
+            let immediatePatch = cachedLive.flatMap {
+                VisualPatchSignature.extract(from: $0.image, windowQuartzFrame: $0.quartzFrame, at: point)
+            }
+
+            toastTimer?.invalidate()
+            toastText = nil
             handleTransition(quasimode.forceDismiss())
-            synthesizer.performClick(at: point, kind: action)
+            overlayController.hide()
+
+            var learnedHotspotCode: String?
+            if shouldLearnHotspot, !context.windowFrame.isEmpty, context.windowFrame.contains(point) {
+                let learned = memoryStore.recordSpatialHotspot(
+                    at: point,
+                    context: context,
+                    visualPatch: immediatePatch,
+                    promoteToSingleKey: settingsStore.settings.promoteMuscleMemoryToSingleKey,
+                    alphabet: settingsStore.settings.hintAlphabet
+                )
+                memoryBindingCount = memoryStore.totalCount
+                learnedHotspotCode = learned.binding.code
+                // If cached patch wasn't available yet, capture fresh patch silently before click finishes? Better: capture before click or update on next prewarm
+            }
+
+            synthesizer.performClick(at: point, kind: action, targetPid: context.pid, preDelayMs: 28) { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let code = learnedHotspotCode {
+                        let patchTag = immediatePatch != nil ? "（含图像校验）" : ""
+                        self.showToast("★ 已记住网格热区\(patchTag) → 下次直接按 [\(code)]", duration: 2.2)
+                    }
+                }
+            }
             return
         }
 

@@ -157,6 +157,12 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
     public var teachShortcutsFromSearch: Bool
     /// Keep learned shortcuts visually highlighted with golden badge accent.
     public var highlightMuscleMemoryBadges: Bool
+    /// Automatically promote learned 2-letter shortcuts (e.g. NG) into ergonomic single-key shortcuts (F, D, S...).
+    public var promoteMuscleMemoryToSingleKey: Bool
+    /// Automatically save Spatial Grid (`;`) click positions (with local visual patch verification) as permanent hotspots.
+    public var autoLearnGridHotspots: Bool
+    /// Passively observe repeated physical mouse clicks (>=2x at same relative icon) to auto-learn non-AX blind spots.
+    public var autoLearnRepeatedMouseClicks: Bool
     /// Maximum hints drawn at once to avoid visual clutter (muscle-memory bindings always kept).
     public var maxVisibleHints: Int
     /// Smooth scroll step speed multiplier.
@@ -172,12 +178,15 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         hudStyle: HUDStyle = .compactAutoAvoid,
         tapMaxDurationMs: Int = 380,
         holdActivationDelayMs: Int = 115,
-        hintAlphabet: String = "FDSAJKLGHWEIOURTCVBNM",
+        hintAlphabet: String = "FDSAJKLGHWERIOUTYPCVBNMQZ",
         enableHybridVision: Bool = true,
         enableBackgroundPrewarm: Bool = true,
         autoEnableElectronAccessibility: Bool = true,
         teachShortcutsFromSearch: Bool = true,
         highlightMuscleMemoryBadges: Bool = true,
+        promoteMuscleMemoryToSingleKey: Bool = true,
+        autoLearnGridHotspots: Bool = true,
+        autoLearnRepeatedMouseClicks: Bool = true,
         maxVisibleHints: Int = 96,
         scrollSpeed: Double = 1.0,
         localLLMEndpoint: String = "http://127.0.0.1:11434/v1/chat/completions",
@@ -195,6 +204,9 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         self.autoEnableElectronAccessibility = autoEnableElectronAccessibility
         self.teachShortcutsFromSearch = teachShortcutsFromSearch
         self.highlightMuscleMemoryBadges = highlightMuscleMemoryBadges
+        self.promoteMuscleMemoryToSingleKey = promoteMuscleMemoryToSingleKey
+        self.autoLearnGridHotspots = autoLearnGridHotspots
+        self.autoLearnRepeatedMouseClicks = autoLearnRepeatedMouseClicks
         self.maxVisibleHints = maxVisibleHints
         self.scrollSpeed = scrollSpeed
         self.localLLMEndpoint = localLLMEndpoint
@@ -215,12 +227,15 @@ public struct KeyPilotSettings: Codable, Equatable, Sendable {
         self.hudStyle = try c.decodeIfPresent(HUDStyle.self, forKey: .hudStyle) ?? .compactAutoAvoid
         self.tapMaxDurationMs = try c.decodeIfPresent(Int.self, forKey: .tapMaxDurationMs) ?? 380
         self.holdActivationDelayMs = try c.decodeIfPresent(Int.self, forKey: .holdActivationDelayMs) ?? 115
-        self.hintAlphabet = try c.decodeIfPresent(String.self, forKey: .hintAlphabet) ?? "FDSAJKLGHWEIOURTCVBNM"
+        self.hintAlphabet = try c.decodeIfPresent(String.self, forKey: .hintAlphabet) ?? "FDSAJKLGHWERIOUTYPCVBNMQZ"
         self.enableHybridVision = try c.decodeIfPresent(Bool.self, forKey: .enableHybridVision) ?? true
         self.enableBackgroundPrewarm = try c.decodeIfPresent(Bool.self, forKey: .enableBackgroundPrewarm) ?? true
         self.autoEnableElectronAccessibility = try c.decodeIfPresent(Bool.self, forKey: .autoEnableElectronAccessibility) ?? true
         self.teachShortcutsFromSearch = try c.decodeIfPresent(Bool.self, forKey: .teachShortcutsFromSearch) ?? true
         self.highlightMuscleMemoryBadges = try c.decodeIfPresent(Bool.self, forKey: .highlightMuscleMemoryBadges) ?? true
+        self.promoteMuscleMemoryToSingleKey = try c.decodeIfPresent(Bool.self, forKey: .promoteMuscleMemoryToSingleKey) ?? true
+        self.autoLearnGridHotspots = try c.decodeIfPresent(Bool.self, forKey: .autoLearnGridHotspots) ?? true
+        self.autoLearnRepeatedMouseClicks = try c.decodeIfPresent(Bool.self, forKey: .autoLearnRepeatedMouseClicks) ?? true
         self.maxVisibleHints = try c.decodeIfPresent(Int.self, forKey: .maxVisibleHints) ?? 96
         self.scrollSpeed = try c.decodeIfPresent(Double.self, forKey: .scrollSpeed) ?? 1.0
         self.localLLMEndpoint = try c.decodeIfPresent(String.self, forKey: .localLLMEndpoint) ?? "http://127.0.0.1:11434/v1/chat/completions"
