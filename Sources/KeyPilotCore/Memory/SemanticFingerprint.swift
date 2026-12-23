@@ -255,6 +255,32 @@ public struct SemanticFingerprint: Codable, Equatable, Hashable, Sendable {
         )
     }
 
+    /// Returns a copy bound to `newBundleId`, rewriting the leading `primaryKey` prefix when present.
+    public func replacingAppBundleId(_ newBundleId: String) -> SemanticFingerprint {
+        let oldPrefix = "\(appBundleId)|"
+        let updatedPrimaryKey: String
+        if primaryKey.hasPrefix(oldPrefix) {
+            updatedPrimaryKey = "\(newBundleId)|" + primaryKey.dropFirst(oldPrefix.count)
+        } else {
+            updatedPrimaryKey = primaryKey
+        }
+        return SemanticFingerprint(
+            appBundleId: newBundleId,
+            windowClass: windowClass,
+            role: role,
+            stableAXIdentifier: stableAXIdentifier,
+            normalizedTitle: normalizedTitle,
+            menuPathKey: menuPathKey,
+            normalizedX: normalizedX,
+            normalizedY: normalizedY,
+            cornerAnchor: cornerAnchor,
+            cornerOffsetX: cornerOffsetX,
+            cornerOffsetY: cornerOffsetY,
+            aspectRatio: aspectRatio,
+            primaryKey: updatedPrimaryKey
+        )
+    }
+
     private func isRoleCompatible(_ a: UIElementRole, _ b: UIElementRole) -> Bool {
         if a == b { return true }
         let clickableSet: Set<UIElementRole> = [.button, .icon, .link, .tab, .textBlock, .unknown]

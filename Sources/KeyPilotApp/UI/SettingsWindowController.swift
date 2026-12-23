@@ -225,6 +225,10 @@ private struct MuscleMemoryInspectorTab: View {
     @State private var editingCode: String = ""
     @State private var editingLabel: String = ""
 
+    private var legacyNonSpatialCount: Int {
+        bindings.filter { !$0.isSpatialHotspot }.count
+    }
+
     private var filteredBindings: [MuscleMemoryBinding] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return bindings }
@@ -245,6 +249,12 @@ private struct MuscleMemoryInspectorTab: View {
                 }
                 Spacer()
                 Button("刷新") { reload() }
+                if legacyNonSpatialCount > 0 {
+                    Button("清理旧扫描 (\(legacyNonSpatialCount))") {
+                        controller.memoryStore.removeLegacyNonSpatialBindings()
+                        reload()
+                    }
+                }
                 Button("清空全部", role: .destructive) {
                     controller.memoryStore.clearAll()
                     reload()
@@ -314,6 +324,14 @@ private struct MuscleMemoryInspectorTab: View {
                                                 .padding(.vertical, 1)
                                                 .background(badgeColor.opacity(0.18))
                                                 .foregroundColor(badgeColor)
+                                                .clipShape(Capsule())
+                                        } else {
+                                            Text("旧自动扫描")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.15))
+                                                .foregroundColor(.secondary)
                                                 .clipShape(Capsule())
                                         }
                                     }

@@ -474,6 +474,211 @@ struct MuscleMemoryTests {
         #expect(visible.count == 1)
     }
 
+    @Test("Legacy non-spatial bindings never steal the 26 letters from spatial hotspots")
+    func legacyNonSpatialBindingsDoNotStealLetters() {
+        let store = MuscleMemoryStore.inMemory()
+        let ctx = makeContext(bundleId: "com.googlecode.iterm2", windowFrame: ScreenRect(x: 0, y: 0, width: 1200, height: 800))
+
+        for (idx, letter) in MuscleMemoryStore.letterSingleKeyPool.enumerated() {
+            let elem = UIElement(
+                id: "legacy-\(idx)",
+                channel: .ocr,
+                role: .button,
+                frame: ScreenRect(x: Double(idx * 30), y: 20, width: 24, height: 24),
+                title: "Legacy \(letter)"
+            )
+            store.recordHintTrigger(
+                element: elem,
+                fingerprint: SemanticFingerprint.make(for: elem, in: ctx),
+                code: letter,
+                context: ctx
+            )
+        }
+        #expect(store.legacyNonSpatialCount == 26)
+
+        var spatialCodes: [String] = []
+        for idx in 0..<7 {
+            let pt = ScreenPoint(x: 100.0 + Double(idx * 90), y: 200.0)
+            let res = store.recordSpatialHotspot(
+                at: pt,
+                context: ctx,
+                visualPatch: nil,
+                promoteToSingleKey: true,
+                useFullSingleKeyPool: true,
+                spatialHotspotsOnly: true
+            )
+            spatialCodes.append(res.binding.code)
+        }
+        #expect(spatialCodes == ["F", "D", "S", "A", "J", "K", "L"])
+    }
+
+    @Test("Startup migration reclaims letters for digit-coded spatial hotspots while preserving existing letters and pinned keys")
+    func startupMigrationReclaimsLettersForDigitHotspots() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keypilot-reclaim-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let ctx = makeContext(bundleId: "com.googlecode.iterm2", windowFrame: ScreenRect(x: 0, y: 0, width: 1200, height: 800))
+        let now = Date()
+        var seeded: [MuscleMemoryBinding] = []
+
+        // 26 legacy non-spatial entries occupying every letter A-Z
+        for (idx, letter) in MuscleMemoryStore.letterSingleKeyPool.enumerated() {
+            let elem = UIElement(id: "leg-\(idx)", channel: .ocr, role: .button, frame: ScreenRect(x: Double(idx * 25), y: 10, width: 20, height: 20), title: "L\(letter)")
+            seeded.append(
+                MuscleMemoryBinding(
+                    appBundleId: ctx.bundleId,
+                    appName: "iTerm2",
+                    code: letter,
+                    fingerprint: SemanticFingerprint.make(for: elem, in: ctx),
+                    displayLabel: "Legacy \(letter)",
+                    hitCount: 1,
+                    isPinned: false,
+                    isSpatialHotspot: false,
+                    createdAt: now,
+                    lastUsedAt: now
+                )
+            )
+        }
+
+        let spatialSpecs: [(String, String, Int, Bool)] = [
+            ("sp-x", "X", 3, false),
+            ("sp-z", "Z", 12, false),
+            ("sp-1", "1", 12, false),
+            ("sp-2", "2", 8, false),
+            ("sp-3", "3", 5, false),
+            ("sp-4", "4", 3, false),
+            ("sp-5", "5", 2, false),
+            ("sp-pin", "9", 1, true)
+        ]
+        for (idx, spec) in spatialSpecs.enumerated() {
+            let elem = UIElement(id: spec.0, channel: .grid, role: .icon, frame: ScreenRect(x: 80 + Double(idx * 90), y: 300, width: 32, height: 32), title: spec.0)
+            seeded.append(
+                MuscleMemoryBinding(
+                    id: spec.0,
+                    appBundleId: ctx.bundleId,
+                    appName: "iTerm2",
+                    code: spec.1,
+                    fingerprint: SemanticFingerprint.make(for: elem, in: ctx),
+                    displayLabel: spec.0,
+                    hitCount: spec.2,
+                    isPinned: spec.3,
+                    isSpatialHotspot: true,
+                    createdAt: now,
+                    lastUsedAt: now
+                )
+            )
+        }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(seeded).write(to: tempURL, options: .atomic)
+
+        // Reload with migrations enabled
+        let store = MuscleMemoryStore(storageURL: tempURL, autoUpgradeLegacyMultiKey: true)
+        let byId = Dictionary(uniqueKeysWithValues: store.spatialHotspots(forApp: ctx.bundleId).map { ($0.id, $0.code) })
+        #expect(byId["sp-x"] == "X")
+        #expect(byId["sp-z"] == "Z")
+        #expect(byId["sp-1"] == "F")
+        #expect(byId["sp-2"] == "D")
+        #expect(byId["sp-3"] == "S")
+        #expect(byId["sp-4"] == "A")
+        #expect(byId["sp-5"] == "J")
+        #expect(byId["sp-pin"] == "9")
+
+        // Verify persisted JSON on disk reflects migration
+        let reloaded = MuscleMemoryStore(storageURL: tempURL, autoUpgradeLegacyMultiKey: false)
+        let persistedById = Dictionary(uniqueKeysWithValues: reloaded.spatialHotspots(forApp: ctx.bundleId).map { ($0.id, $0.code) })
+        #expect(persistedById == byId)
+
+        // Verify legacy cleanup removes only non-spatial records
+        reloaded.removeLegacyNonSpatialBindings()
+        #expect(reloaded.legacyNonSpatialCount == 0)
+        #expect(reloaded.spatialHotspots(forApp: ctx.bundleId).count == spatialSpecs.count)
+    }
+
+    @Test("Stable bundle ID and ephemeral pid.* migration consolidate unbundled app restarts")
+    func stableBundleIdAndPidMigrationConsolidateRestarts() throws {
+        #expect(
+            AppContext.stableBundleIdentifier(
+                bundleIdentifier: nil,
+                executableName: "qemu-system-aarch64",
+                localizedName: "qemu-system-aarch64",
+                pid: 14783
+            ) == "app.qemu-system-aarch64"
+        )
+        #expect(
+            AppContext.stableBundleIdentifier(
+                bundleIdentifier: "com.apple.Terminal",
+                executableName: "Terminal",
+                localizedName: "终端",
+                pid: 12
+            ) == "com.apple.Terminal"
+        )
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("keypilot-pid-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let now = Date()
+        let older = now.addingTimeInterval(-3600)
+        let winFrame = ScreenRect(x: 100, y: 100, width: 500, height: 400)
+        let oldCtx = AppContext(bundleId: "pid.2218", appName: "qemu-system-aarch64", pid: 2218, windowFrame: winFrame, screenFrame: screen)
+        let newCtx = AppContext(bundleId: "pid.14783", appName: "qemu-system-aarch64", pid: 14783, windowFrame: winFrame, screenFrame: screen)
+
+        func makeSpatial(id: String, ctx: AppContext, code: String, x: Double, y: Double, hits: Int, date: Date) -> MuscleMemoryBinding {
+            let elem = UIElement(id: id, channel: .grid, role: .icon, frame: ScreenRect(x: x - 16, y: y - 16, width: 32, height: 32), title: id)
+            return MuscleMemoryBinding(
+                id: id,
+                appBundleId: ctx.bundleId,
+                appName: ctx.appName,
+                code: code,
+                fingerprint: SemanticFingerprint.make(for: elem, in: ctx),
+                displayLabel: id,
+                hitCount: hits,
+                isPinned: false,
+                isSpatialHotspot: true,
+                createdAt: date,
+                lastUsedAt: date
+            )
+        }
+
+        let seeded: [MuscleMemoryBinding] = [
+            // Newer session keeps F, D, S
+            makeSpatial(id: "new-f", ctx: newCtx, code: "F", x: 140, y: 140, hits: 2, date: now),
+            makeSpatial(id: "new-d", ctx: newCtx, code: "D", x: 260, y: 140, hits: 1, date: now),
+            makeSpatial(id: "new-s", ctx: newCtx, code: "S", x: 380, y: 140, hits: 1, date: now),
+            // Older session: overlaps new-f (144, 142 -> dist < 20pt), plus 2 distinct hotspots colliding on D, S
+            makeSpatial(id: "old-overlap", ctx: oldCtx, code: "F", x: 144, y: 142, hits: 3, date: older),
+            makeSpatial(id: "old-d", ctx: oldCtx, code: "D", x: 140, y: 360, hits: 1, date: older),
+            makeSpatial(id: "old-s", ctx: oldCtx, code: "S", x: 380, y: 360, hits: 1, date: older)
+        ]
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(seeded).write(to: tempURL, options: .atomic)
+
+        let store = MuscleMemoryStore(storageURL: tempURL, autoUpgradeLegacyMultiKey: true)
+        let all = store.allBindings()
+        #expect(all.filter { $0.appBundleId.hasPrefix("pid.") }.isEmpty)
+        #expect(all.count == 5)
+        #expect(all.allSatisfy { $0.appBundleId == "app.qemu-system-aarch64" })
+        #expect(all.allSatisfy { $0.fingerprint.appBundleId == "app.qemu-system-aarch64" })
+        #expect(all.allSatisfy { $0.fingerprint.primaryKey.hasPrefix("app.qemu-system-aarch64|") })
+
+        let mergedF = try #require(all.first(where: { $0.id == "new-f" }))
+        #expect(mergedF.code == "F")
+        #expect(mergedF.hitCount == 5)
+
+        let byId = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0.code) })
+        #expect(byId["new-d"] == "D")
+        #expect(byId["new-s"] == "S")
+
+        let codes = all.map(\.code)
+        #expect(Set(codes).count == 5)
+        #expect(codes.allSatisfy { MuscleMemoryStore.letterSingleKeyPool.contains($0) })
+    }
+
     private func assertPrefixFree(_ hints: [AssignedHint]) {
         let codes = hints.map(\.code)
         #expect(Set(codes).count == codes.count)

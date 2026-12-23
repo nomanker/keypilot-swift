@@ -35,6 +35,38 @@ public struct AppContext: Codable, Equatable, Hashable, Sendable {
         if ratio < 0.35 { return "dialog" }
         return "main"
     }
+
+    /// Produces a stable app identifier for both bundled `.app` packages and unbundled executables
+    /// (falling back to `pid.<pid>` only when neither bundle ID, executable name, nor localized name exists).
+    public static func stableBundleIdentifier(
+        bundleIdentifier: String?,
+        executableName: String?,
+        localizedName: String?,
+        pid: Int32
+    ) -> String {
+        if let bundle = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundle.isEmpty {
+            return bundle
+        }
+
+        let candidates = [executableName, localizedName]
+        for raw in candidates {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { continue }
+            var normalized = trimmed.lowercased()
+                .replacingOccurrences(of: " ", with: "-")
+                .replacingOccurrences(of: "/", with: "-")
+            while normalized.contains("--") {
+                normalized = normalized.replacingOccurrences(of: "--", with: "-")
+            }
+            normalized = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if !normalized.isEmpty {
+                return "app.\(normalized)"
+            }
+        }
+
+        return "pid.\(pid)"
+    }
 }
 
 /// Operating modes of KeyPilot.

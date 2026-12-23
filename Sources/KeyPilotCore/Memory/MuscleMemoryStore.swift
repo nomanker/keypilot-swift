@@ -5,7 +5,7 @@ import Foundation
 /// Spatial Grid clicks, or repeated physical mouse clicks.
 public struct MuscleMemoryBinding: Identifiable, Codable, Equatable, Sendable {
     public let id: String
-    public let appBundleId: String
+    public var appBundleId: String
     public var appName: String
     /// Uppercase shortcut sequence (auto-promoted to ergonomic single keys like "F", "D", "S").
     public var code: String
@@ -112,11 +112,14 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         "F", "D", "S", "A", "J", "K", "L", "G", "H",
         "E", "R", "I", "O", "U", "W", "T", "Y", "P"
     ]
-    /// Full 35 single-key pool used in Pure Single-Key Organic Grid mode (strictly 1 keystroke per target).
-    public static let allSingleKeyPool: [String] = [
+    /// All 26 ergonomic single-letter keys (strictly preferred for spatial hotspots before any digits).
+    public static let letterSingleKeyPool: [String] = [
         "F", "D", "S", "A", "J", "K", "L", "G", "H",
         "E", "R", "I", "O", "U", "W", "T", "Y", "P",
-        "C", "V", "B", "N", "M", "Q", "X", "Z",
+        "C", "V", "B", "N", "M", "Q", "X", "Z"
+    ]
+    /// Full 35 single-key pool used in Pure Single-Key Organic Grid mode (digits only overflow past 26 letters).
+    public static let allSingleKeyPool: [String] = letterSingleKeyPool + [
         "1", "2", "3", "4", "5", "6", "7", "8", "9"
     ]
 
@@ -135,7 +138,9 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         self.storageURL = storageURL
         loadFromDisk()
         if autoUpgradeLegacyMultiKey {
+            migrateEphemeralPidBindingsIfNeeded()
             upgradeLegacyMultiKeyBindingsIfNeeded()
+            reclaimLettersForSpatialHotspotsIfNeeded()
         }
     }
 
@@ -174,6 +179,24 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return bindings.count
+    }
+
+    public var legacyNonSpatialCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bindings.reduce(0) { $0 + ($1.isSpatialHotspot ? 0 : 1) }
+    }
+
+    public func removeLegacyNonSpatialBindings() {
+        lock.lock()
+        let before = bindings.count
+        bindings.removeAll { !$0.isSpatialHotspot }
+        let changed = bindings.count != before
+        let snapshot = bindings
+        lock.unlock()
+        if changed {
+            saveToDisk(snapshot)
+        }
     }
 
     public func bestMatch(for fingerprint: SemanticFingerprint) -> (binding: MuscleMemoryBinding, score: Double)? {
@@ -306,6 +329,7 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         isGlobalScreen: Bool = false,
         promoteToSingleKey: Bool = true,
         useFullSingleKeyPool: Bool = false,
+        spatialHotspotsOnly: Bool = true,
         alphabet: String = StableHintAllocator.defaultAlphabet,
         now: Date = Date()
     ) -> MuscleMemoryLearnResult {
@@ -355,7 +379,12 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             }
             var didPromote = false
             if promoteToSingleKey && !existing.isPinned && existing.code.count > 1 {
-                let otherCodes = occupiedCodesLocked(forApp: targetBundleId, includeGlobal: !isGlobalScreen, excludingIndex: idx)
+                let otherCodes = occupiedCodesLocked(
+                    forApp: targetBundleId,
+                    includeGlobal: !isGlobalScreen,
+                    spatialHotspotsOnly: spatialHotspotsOnly,
+                    excludingIndex: idx
+                )
                 if let sk = pickFreeSingleKey(existing: otherCodes, useFullPool: useFullSingleKeyPool) {
                     existing.code = sk
                     didPromote = true
@@ -364,7 +393,12 @@ public final class MuscleMemoryStore: @unchecked Sendable {
             bindings[idx] = existing
             result = MuscleMemoryLearnResult(binding: existing, isNewlyLearned: false, promotedToSingleKey: didPromote)
         } else {
-            let existingCodes = occupiedCodesLocked(forApp: targetBundleId, includeGlobal: !isGlobalScreen, excludingIndex: nil)
+            let existingCodes = occupiedCodesLocked(
+                forApp: targetBundleId,
+                includeGlobal: !isGlobalScreen,
+                spatialHotspotsOnly: spatialHotspotsOnly,
+                excludingIndex: nil
+            )
             let chosenCode: String
             let didPromote: Bool
             if promoteToSingleKey, let sk = pickFreeSingleKey(existing: existingCodes, useFullPool: useFullSingleKeyPool) {
@@ -658,34 +692,111 @@ public final class MuscleMemoryStore: @unchecked Sendable {
 
     // MARK: - Private helpers
 
+    /// Consolidates orphaned `pid.<digits>` bindings produced by older builds for unbundled apps
+    /// into stable `app.<normalized-name>` identifiers, merging overlapping spatial hotspots cleanly.
+    private func migrateEphemeralPidBindingsIfNeeded() {
+        lock.lock()
+        var ephemeralEntries: [MuscleMemoryBinding] = []
+        var remaining: [MuscleMemoryBinding] = []
+        remaining.reserveCapacity(bindings.count)
+
+        for binding in bindings {
+            if Self.isEphemeralPidBundleId(binding.appBundleId) {
+                let targetId = AppContext.stableBundleIdentifier(
+                    bundleIdentifier: nil,
+                    executableName: nil,
+                    localizedName: binding.appName,
+                    pid: 0
+                )
+                if !targetId.hasPrefix("pid.") {
+                    ephemeralEntries.append(binding)
+                    continue
+                }
+            }
+            remaining.append(binding)
+        }
+
+        guard !ephemeralEntries.isEmpty else {
+            lock.unlock()
+            return
+        }
+
+        bindings = remaining
+        // Newest session keeps its learned letters first
+        ephemeralEntries.sort { lhs, rhs in
+            if lhs.lastUsedAt != rhs.lastUsedAt {
+                return lhs.lastUsedAt > rhs.lastUsedAt
+            }
+            return lhs.priorityScore > rhs.priorityScore
+        }
+
+        for var entry in ephemeralEntries {
+            let targetId = AppContext.stableBundleIdentifier(
+                bundleIdentifier: nil,
+                executableName: nil,
+                localizedName: entry.appName,
+                pid: 0
+            )
+            entry.appBundleId = targetId
+            entry.fingerprint = entry.fingerprint.replacingAppBundleId(targetId)
+
+            if entry.isSpatialHotspot,
+               let matchIdx = findMatchingSpatialHotspotIndexLocked(for: entry.fingerprint, patch: entry.visualPatch) {
+                bindings[matchIdx].hitCount += entry.hitCount
+                bindings[matchIdx].lastUsedAt = max(bindings[matchIdx].lastUsedAt, entry.lastUsedAt)
+                if bindings[matchIdx].visualPatch == nil, let patch = entry.visualPatch {
+                    bindings[matchIdx].visualPatch = patch
+                }
+                continue
+            }
+
+            let usedCodes = occupiedCodesLocked(
+                forApp: targetId,
+                includeGlobal: true,
+                spatialHotspotsOnly: entry.isSpatialHotspot,
+                excludingIndex: nil
+            )
+            if usedCodes.contains(entry.code) || (!entry.isPinned && !Self.isSingleASCIILetter(entry.code)) {
+                if let replacement = pickFreeSingleKey(existing: usedCodes, useFullPool: true) {
+                    entry.code = replacement
+                }
+            }
+            bindings.append(entry)
+        }
+
+        let snapshot = bindings
+        lock.unlock()
+        saveToDisk(snapshot)
+    }
+
     /// Upgrades any legacy unpinned multi-letter bindings (e.g. `NO`, `NG`) in existing `muscle-memory.json`
     /// into ergonomic single keys from `allSingleKeyPool` so users immediately enjoy 1-key muscle memory.
     private func upgradeLegacyMultiKeyBindingsIfNeeded() {
         lock.lock()
         var changed = false
-        let globalCodes = Set(bindings.filter { $0.appBundleId == Self.globalScreenBundleId && ($0.isPinned || $0.code.count == 1) }.map(\.code))
         let apps = Set(bindings.map(\.appBundleId)).sorted { lhs, rhs in
             if lhs == Self.globalScreenBundleId { return true }
             if rhs == Self.globalScreenBundleId { return false }
             return lhs < rhs
         }
-        var upgradedGlobalCodes = globalCodes
+
         for appId in apps {
-            var usedCodes = Set(bindings.filter { $0.appBundleId == appId && ($0.isPinned || $0.code.count == 1) }.map(\.code))
-            if appId != Self.globalScreenBundleId {
-                usedCodes.formUnion(upgradedGlobalCodes)
-            }
             let candidateIndices = bindings.indices
                 .filter { bindings[$0].appBundleId == appId && !bindings[$0].isPinned && bindings[$0].code.count > 1 }
                 .sorted { bindings[$0].priorityScore > bindings[$1].priorityScore }
 
             for idx in candidateIndices {
+                let isSpatial = bindings[idx].isSpatialHotspot
+                var usedCodes = Set(bindings.enumerated().compactMap { offset, b -> String? in
+                    guard offset != idx else { return nil }
+                    if isSpatial && !b.isSpatialHotspot { return nil }
+                    let sameScope = (b.appBundleId == appId) || (appId != Self.globalScreenBundleId && b.appBundleId == Self.globalScreenBundleId)
+                    guard sameScope else { return nil }
+                    return (b.isPinned || b.code.count == 1) ? b.code : nil
+                })
                 if let singleKey = pickFreeSingleKey(existing: usedCodes, useFullPool: true) {
                     bindings[idx].code = singleKey
                     usedCodes.insert(singleKey)
-                    if appId == Self.globalScreenBundleId {
-                        upgradedGlobalCodes.insert(singleKey)
-                    }
                     changed = true
                 }
             }
@@ -697,14 +808,76 @@ public final class MuscleMemoryStore: @unchecked Sendable {
         }
     }
 
-    private func occupiedCodesLocked(forApp bundleId: String, includeGlobal: Bool, excludingIndex: Int?) -> Set<String> {
+    /// Reclaims ergonomic A–Z letters for unpinned spatial hotspots previously pushed onto digits (`1`–`9`)
+    /// by invisible legacy non-spatial bindings. Preserves existing single-letter hotspots and pinned keys.
+    private func reclaimLettersForSpatialHotspotsIfNeeded() {
+        lock.lock()
+        var changed = false
+        let appsWithSpatial = Set(bindings.filter(\.isSpatialHotspot).map(\.appBundleId)).sorted { lhs, rhs in
+            if lhs == Self.globalScreenBundleId { return true }
+            if rhs == Self.globalScreenBundleId { return false }
+            return lhs < rhs
+        }
+
+        for appId in appsWithSpatial {
+            var usedSpatialCodes = Set(bindings.compactMap { b -> String? in
+                guard b.isSpatialHotspot else { return nil }
+                let sameScope = (b.appBundleId == appId) || (appId != Self.globalScreenBundleId && b.appBundleId == Self.globalScreenBundleId)
+                guard sameScope else { return nil }
+                return (b.isPinned || Self.isSingleASCIILetter(b.code)) ? b.code : nil
+            })
+
+            let candidateIndices = bindings.indices
+                .filter { idx in
+                    let b = bindings[idx]
+                    return b.appBundleId == appId
+                        && b.isSpatialHotspot
+                        && !b.isPinned
+                        && !Self.isSingleASCIILetter(b.code)
+                }
+                .sorted { bindings[$0].priorityScore > bindings[$1].priorityScore }
+
+            for idx in candidateIndices {
+                if let letter = Self.letterSingleKeyPool.first(where: { !hasPrefixConflict(candidate: $0, existing: usedSpatialCodes) }) {
+                    bindings[idx].code = letter
+                    usedSpatialCodes.insert(letter)
+                    changed = true
+                }
+            }
+        }
+
+        let snapshot = bindings
+        lock.unlock()
+        if changed {
+            saveToDisk(snapshot)
+        }
+    }
+
+    private func occupiedCodesLocked(
+        forApp bundleId: String,
+        includeGlobal: Bool,
+        spatialHotspotsOnly: Bool = false,
+        excludingIndex: Int?
+    ) -> Set<String> {
         Set(bindings.enumerated().compactMap { idx, b in
             if let excludingIndex, idx == excludingIndex { return nil }
+            if spatialHotspotsOnly && !b.isSpatialHotspot { return nil }
             if b.appBundleId == bundleId || (includeGlobal && b.appBundleId == Self.globalScreenBundleId) {
                 return b.code
             }
             return nil
         })
+    }
+
+    private static func isSingleASCIILetter(_ code: String) -> Bool {
+        guard code.count == 1, let scalar = code.unicodeScalars.first else { return false }
+        return scalar.value >= 65 && scalar.value <= 90
+    }
+
+    private static func isEphemeralPidBundleId(_ bundleId: String) -> Bool {
+        guard bundleId.hasPrefix("pid.") else { return false }
+        let suffix = bundleId.dropFirst(4)
+        return !suffix.isEmpty && suffix.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
     }
 
     private func findMatchingIndexLocked(for fingerprint: SemanticFingerprint) -> Int? {

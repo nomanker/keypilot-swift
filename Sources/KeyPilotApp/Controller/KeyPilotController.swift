@@ -316,6 +316,8 @@ final class KeyPilotController: ObservableObject {
                     context: promoted.appContext,
                     visualPatch: promoted.patch,
                     promoteToSingleKey: promoteSingle,
+                    useFullSingleKeyPool: self.settingsStore.settings.discoveryMode == .organicGridOnly,
+                    spatialHotspotsOnly: self.settingsStore.settings.discoveryMode == .organicGridOnly,
                     alphabet: alphabet
                 )
                 self.memoryBindingCount = self.memoryStore.totalCount
@@ -1000,6 +1002,7 @@ final class KeyPilotController: ObservableObject {
                     isGlobalScreen: !isInsideActiveWindow,
                     promoteToSingleKey: true,
                     useFullSingleKeyPool: settingsStore.settings.discoveryMode == .organicGridOnly,
+                    spatialHotspotsOnly: settingsStore.settings.discoveryMode == .organicGridOnly,
                     alphabet: settingsStore.settings.hintAlphabet
                 )
                 memoryBindingCount = memoryStore.totalCount

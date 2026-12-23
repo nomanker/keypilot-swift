@@ -69,7 +69,12 @@ final class WindowManagerService: @unchecked Sendable {
             )
         }
 
-        let bundleId = frontApp.bundleIdentifier ?? "pid.\(frontApp.processIdentifier)"
+        let bundleId = AppContext.stableBundleIdentifier(
+            bundleIdentifier: frontApp.bundleIdentifier,
+            executableName: frontApp.executableURL?.lastPathComponent,
+            localizedName: frontApp.localizedName,
+            pid: frontApp.processIdentifier
+        )
         let appName = frontApp.localizedName ?? bundleId
         let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
 
